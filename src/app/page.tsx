@@ -676,6 +676,28 @@ export default function BudgetPlannerApp() {
     window.location.href = "/login";
   }
 
+  function handleClearDemoData() {
+    if (
+      !window.confirm(
+        "Clear all sample credit cards and transactions so you can start fresh with your own data?"
+      )
+    ) {
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      monthlyTakeHomeIncome: 0,
+      extraMonthlyDebtBudget: 0,
+      creditCards: [],
+      savingsGoals: prev.savingsGoals.map((g) => ({
+        ...g,
+        currentAmount: 0,
+      })),
+      transactions: [],
+      latestAiReport: undefined,
+    }));
+  }
+
   const filteredTransactions = useMemo(() => {
     return state.transactions.filter((t) => {
       if (txFilterCard !== "all" && t.creditCardId !== txFilterCard) {
@@ -791,6 +813,15 @@ export default function BudgetPlannerApp() {
               className="rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3 py-1.5 text-xs transition cursor-pointer"
             >
               + Quick Add
+            </button>
+
+            <button
+              type="button"
+              onClick={handleClearDemoData}
+              className="rounded-lg border border-rose-500/30 hover:border-rose-500/60 bg-rose-950/20 px-2.5 py-1.5 text-xs text-rose-300 hover:text-rose-200 cursor-pointer"
+              title="Clear sample cards and transactions to start fresh"
+            >
+              Start Fresh
             </button>
 
             <button
@@ -1761,6 +1792,7 @@ export default function BudgetPlannerApp() {
                       <th className="p-3">Type</th>
                       <th className="p-3">Category (Auto-Rule)</th>
                       <th className="p-3 text-right">Amount</th>
+                      <th className="p-3 text-right w-10"></th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
@@ -1849,6 +1881,23 @@ export default function BudgetPlannerApp() {
                             }`}
                           >
                             {formatMoney(tx.amount, state.currency)}
+                          </td>
+                          <td className="p-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setState((prev) => ({
+                                  ...prev,
+                                  transactions: prev.transactions.filter(
+                                    (item) => item.id !== tx.id
+                                  ),
+                                }))
+                              }
+                              className="text-slate-500 hover:text-rose-400 px-1.5 py-0.5 cursor-pointer"
+                              title="Delete transaction"
+                            >
+                              ✕
+                            </button>
                           </td>
                         </tr>
                       );

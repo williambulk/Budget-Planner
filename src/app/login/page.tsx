@@ -28,6 +28,9 @@ export default function LoginPage() {
         return;
       }
 
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
       router.push("/");
       router.refresh();
     } catch {
@@ -77,7 +80,7 @@ export default function LoginPage() {
               value={passcode}
               onChange={(e) => setPasscode(e.target.value)}
               placeholder="••••••••••••••••"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white placeholder-slate-600 focus:border-emerald-500 focus:outline-none"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-base text-white placeholder-slate-600 focus:border-emerald-500 focus:outline-none"
             />
           </div>
 

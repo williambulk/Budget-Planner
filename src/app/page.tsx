@@ -890,7 +890,7 @@ export default function BudgetPlannerApp() {
   }, [state.transactions, selectedMonth, txFilterCard, txFilterType]);
 
   return (
-    <div className="min-h-screen pb-24 md:pb-12">
+    <div className="min-h-screen pb-24 md:pb-12 overflow-x-hidden">
       {/* Top Navigation & Security Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#090d16]/90 backdrop-blur-md">
         <div className="mx-auto max-w-7xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -963,7 +963,7 @@ export default function BudgetPlannerApp() {
                     : selectedMonth
                 }
                 onChange={(e) => setSelectedMonth(e.target.value || "all")}
-                className="bg-transparent text-xs font-semibold text-emerald-300 focus:outline-none cursor-pointer"
+                className="bg-transparent text-base sm:text-xs font-semibold text-emerald-300 focus:outline-none cursor-pointer"
               />
               <button
                 type="button"
@@ -994,7 +994,7 @@ export default function BudgetPlannerApp() {
                   currency: e.target.value as CurrencyCode,
                 }))
               }
-              className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
+              className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-base sm:text-xs text-slate-200"
             >
               <option value="CAD">CAD ($)</option>
               <option value="USD">USD ($)</option>
@@ -1619,7 +1619,7 @@ export default function BudgetPlannerApp() {
                                   ),
                                 }));
                               }}
-                              className="mt-0.5 w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-bold text-white"
+                              className="mt-0.5 w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-base sm:text-xs font-bold text-white"
                             />
                           </div>
 
@@ -1645,7 +1645,7 @@ export default function BudgetPlannerApp() {
                                   ),
                                 }));
                               }}
-                              className="mt-0.5 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-semibold text-slate-200"
+                              className="mt-0.5 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-base sm:text-xs font-semibold text-slate-200"
                             />
                           </div>
 
@@ -1753,7 +1753,7 @@ export default function BudgetPlannerApp() {
                                   ),
                                 }));
                               }}
-                              className="mt-0.5 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-semibold text-emerald-300"
+                              className="mt-0.5 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-base sm:text-xs font-semibold text-emerald-300"
                             />
                           </div>
                           <div className="text-right">
@@ -1943,7 +1943,7 @@ export default function BudgetPlannerApp() {
                                 ),
                               }));
                             }}
-                            className="w-20 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right text-xs font-semibold text-slate-200 focus:border-emerald-500 focus:outline-none"
+                            className="w-20 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right text-base sm:text-xs font-semibold text-slate-200 focus:border-emerald-500 focus:outline-none"
                             title="Edit monthly budget target for this category"
                           />
                         </div>
@@ -2038,7 +2038,7 @@ export default function BudgetPlannerApp() {
                     id="target-card-select"
                     value={importTargetCardId}
                     onChange={(e) => setImportTargetCardId(e.target.value)}
-                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-base sm:text-xs text-white"
                   >
                     <option value="">Checking / Debit / Cash</option>
                     {state.creditCards.map((c) => (
@@ -2179,7 +2179,7 @@ export default function BudgetPlannerApp() {
                     aria-label="Filter by Card"
                     value={txFilterCard}
                     onChange={(e) => setTxFilterCard(e.target.value)}
-                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200"
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-base sm:text-xs text-slate-200"
                   >
                     <option value="all">All Cards &amp; Accounts</option>
                     {state.creditCards.map((c) => (
@@ -2193,7 +2193,7 @@ export default function BudgetPlannerApp() {
                     aria-label="Filter by Transaction Type"
                     value={txFilterType}
                     onChange={(e) => setTxFilterType(e.target.value)}
-                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200"
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-base sm:text-xs text-slate-200"
                   >
                     <option value="all">All Types</option>
                     <option value="expense">Purchases / Expenses</option>
@@ -2304,7 +2304,7 @@ export default function BudgetPlannerApp() {
                                   ],
                                 }));
                               }}
-                              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+                              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-base sm:text-xs text-slate-200"
                             >
                               {state.categories.map((c) => (
                                 <option key={c.id} value={c.id}>
@@ -2453,7 +2453,7 @@ export default function BudgetPlannerApp() {
                 required
                 value={qaDate}
                 onChange={(e) => setQaDate(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               />
             </div>
           </div>
@@ -2468,7 +2468,7 @@ export default function BudgetPlannerApp() {
               placeholder="e.g., Trader Joe's, Uber Eats, Card A Payment"
               value={qaMerchant}
               onChange={(e) => setQaMerchant(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
             />
           </div>
 
@@ -2480,7 +2480,7 @@ export default function BudgetPlannerApp() {
               <select
                 value={qaCardId}
                 onChange={(e) => setQaCardId(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               >
                 <option value="">Checking / Debit</option>
                 {state.creditCards.map((c) => (
@@ -2497,7 +2497,7 @@ export default function BudgetPlannerApp() {
                 <select
                   value={qaCategoryId}
                   onChange={(e) => setQaCategoryId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
                 >
                   {state.categories
                     .filter(
@@ -2574,7 +2574,7 @@ export default function BudgetPlannerApp() {
               placeholder="e.g., Chase Sapphire, Nubank, Amex"
               value={newCardName}
               onChange={(e) => setNewCardName(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
             />
           </div>
 
@@ -2590,7 +2590,7 @@ export default function BudgetPlannerApp() {
                 placeholder="2500"
                 value={newCardBalance}
                 onChange={(e) => setNewCardBalance(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               />
             </div>
             <div>
@@ -2604,7 +2604,7 @@ export default function BudgetPlannerApp() {
                 placeholder="24.99"
                 value={newCardApr}
                 onChange={(e) => setNewCardApr(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               />
             </div>
           </div>
@@ -2621,7 +2621,7 @@ export default function BudgetPlannerApp() {
                 placeholder="75"
                 value={newCardMin}
                 onChange={(e) => setNewCardMin(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               />
             </div>
             <div>
@@ -2634,7 +2634,7 @@ export default function BudgetPlannerApp() {
                 placeholder="5000"
                 value={newCardLimit}
                 onChange={(e) => setNewCardLimit(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               />
             </div>
           </div>
@@ -2677,7 +2677,7 @@ export default function BudgetPlannerApp() {
               placeholder="e.g., Main Job Paycheck, Partner Income, Freelance"
               value={newIncomeName}
               onChange={(e) => setNewIncomeName(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
             />
           </div>
 
@@ -2693,7 +2693,7 @@ export default function BudgetPlannerApp() {
                 placeholder="2200"
                 value={newIncomeAmount}
                 onChange={(e) => setNewIncomeAmount(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white font-bold"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white font-bold"
               />
             </div>
 
@@ -2704,7 +2704,7 @@ export default function BudgetPlannerApp() {
                 onChange={(e) =>
                   setNewIncomeFreq(e.target.value as IncomeFrequency)
                 }
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               >
                 <option value="bi_weekly_2x">
                   Bi-Weekly (2 Paychecks / Mo)

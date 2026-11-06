@@ -20,8 +20,8 @@ function getSigningSecret(): string {
 }
 
 export function isAuthConfigured(): boolean {
-  const passcode = process.env.APP_ACCESS_PASSCODE;
-  return Boolean(passcode && passcode.trim().length > 0);
+  const passcode = process.env.APP_ACCESS_PASSCODE?.trim();
+  return Boolean(passcode && passcode.length > 0 && passcode !== "[SENSITIVE]");
 }
 
 /**

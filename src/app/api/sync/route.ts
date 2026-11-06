@@ -3,9 +3,18 @@ import { createClient } from "@supabase/supabase-js";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
 
 function getSupabaseAdmin() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!url || !serviceKey) return null;
+  const url = (
+    process.env.SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URLSUPABASE_URL
+  )?.trim();
+  const serviceKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY
+  )?.trim();
+  if (!url || !serviceKey || url === "[SENSITIVE]" || serviceKey === "[SENSITIVE]") {
+    return null;
+  }
 
   return createClient(url, serviceKey, {
     auth: { persistSession: false, autoRefreshToken: false },

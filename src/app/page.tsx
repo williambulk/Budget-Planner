@@ -79,7 +79,10 @@ export default function BudgetPlannerApp() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
 
-  // Transaction filter state
+  // Transaction & Month filter state
+  const [selectedMonth, setSelectedMonth] = useState<string>(() =>
+    new Date().toISOString().slice(0, 7)
+  );
   const [txFilterCard, setTxFilterCard] = useState<string>("all");
   const [txFilterType, setTxFilterType] = useState<string>("all");
 
@@ -173,7 +176,12 @@ export default function BudgetPlannerApp() {
       { total: number; count: number; isRecurring: boolean }
     >();
 
-    for (const tx of state.transactions) {
+    const monthTransactions =
+      selectedMonth === "all"
+        ? state.transactions
+        : state.transactions.filter((tx) => tx.date.startsWith(selectedMonth));
+
+    for (const tx of monthTransactions) {
       if (tx.txType === "income") {
         loggedIncome += tx.amount;
         continue;
@@ -214,6 +222,36 @@ export default function BudgetPlannerApp() {
       mEntry.isRecurring = mEntry.isRecurring || tx.isRecurring;
       spendByMerchant.set(tx.cleanMerchant, mEntry);
     }
+
+    // Find recurring expenses from previous months not yet logged in selectedMonth
+    const currentMonthRecurringMerchants = new Set(
+      monthTransactions
+        .filter((t) => t.isRecurring)
+        .map((t) => t.cleanMerchant.toUpperCase())
+    );
+    const missingRecurringMap = new Map<string, Transaction>();
+    if (selectedMonth !== "all") {
+      for (const tx of state.transactions) {
+        if (
+          tx.isRecurring &&
+          tx.txType === "expense" &&
+          !tx.date.startsWith(selectedMonth)
+        ) {
+          const key = tx.cleanMerchant.toUpperCase();
+          if (
+            !currentMonthRecurringMerchants.has(key) &&
+            !missingRecurringMap.has(key)
+          ) {
+            missingRecurringMap.set(key, tx);
+          }
+        }
+      }
+    }
+    const missingRecurringBills = Array.from(missingRecurringMap.values());
+    const missingRecurringTotal = missingRecurringBills.reduce(
+      (sum, t) => sum + t.amount,
+      0
+    );
 
     const incomeFromSources = (state.incomeSources || []).reduce(
       (sum, src) =>
@@ -291,11 +329,13 @@ export default function BudgetPlannerApp() {
       plannedFlexibleBudget,
       totalPlannedCategoryBudget,
       plannedSurplusAfterBudget,
+      missingRecurringBills,
+      missingRecurringTotal,
       monthElapsedPct,
       categoryBreakdowns,
       topMerchants,
     };
-  }, [state, debtSim.totalMinimumPayments]);
+  }, [state, debtSim.totalMinimumPayments, selectedMonth]);
 
   // Quick-Add Transaction handler
   function handleQuickAddSubmit(e: React.FormEvent) {
@@ -792,8 +832,53 @@ export default function BudgetPlannerApp() {
     }));
   }
 
+  function handleCarryOverRecurringToMonth() {
+    if (
+      selectedMonth === "all" ||
+      analytics.missingRecurringBills.length === 0
+    ) {
+      return;
+    }
+
+    const [yearStr, monthStr] = selectedMonth.split("-");
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+    const maxDaysInTargetMonth = new Date(year, month, 0).getDate();
+
+    const carriedOver: Transaction[] = analytics.missingRecurringBills.map(
+      (template, idx) => {
+        const origDay = Number(template.date.slice(8, 10)) || 1;
+        const safeDay = String(
+          Math.min(Math.max(1, origDay), maxDaysInTargetMonth)
+        ).padStart(2, "0");
+        const newDate = `${selectedMonth}-${safeDay}`;
+        const dedupHash = computeDedupHash(
+          newDate,
+          template.amount,
+          template.rawDescription || template.cleanMerchant,
+          idx
+        );
+        return {
+          ...template,
+          id: `tx-rec-${Date.now()}-${idx}`,
+          date: newDate,
+          dedupHash,
+          source: "manual",
+        };
+      }
+    );
+
+    setState((prev) => ({
+      ...prev,
+      transactions: [...carriedOver, ...prev.transactions],
+    }));
+  }
+
   const filteredTransactions = useMemo(() => {
     return state.transactions.filter((t) => {
+      if (selectedMonth !== "all" && !t.date.startsWith(selectedMonth)) {
+        return false;
+      }
       if (txFilterCard !== "all" && t.creditCardId !== txFilterCard) {
         return false;
       }
@@ -802,7 +887,7 @@ export default function BudgetPlannerApp() {
       }
       return true;
     });
-  }, [state.transactions, txFilterCard, txFilterType]);
+  }, [state.transactions, selectedMonth, txFilterCard, txFilterType]);
 
   return (
     <div className="min-h-screen pb-24 md:pb-12">
@@ -866,8 +951,40 @@ export default function BudgetPlannerApp() {
             </button>
           </nav>
 
-          {/* Controls: Currency, Sync Status, Quick Add, Lock */}
-          <div className="flex items-center gap-2">
+          {/* Controls: Month Picker, Currency, Sync Status, Quick Add, Lock */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs">
+              <input
+                type="month"
+                aria-label="Selected Month"
+                value={
+                  selectedMonth === "all"
+                    ? new Date().toISOString().slice(0, 7)
+                    : selectedMonth
+                }
+                onChange={(e) => setSelectedMonth(e.target.value || "all")}
+                className="bg-transparent text-xs font-semibold text-emerald-300 focus:outline-none cursor-pointer"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedMonth((prev) =>
+                    prev === "all"
+                      ? new Date().toISOString().slice(0, 7)
+                      : "all"
+                  )
+                }
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                  selectedMonth === "all"
+                    ? "bg-emerald-500 text-slate-950 font-bold"
+                    : "text-slate-400 hover:text-white"
+                }`}
+                title="Toggle between single-month view and all-time view"
+              >
+                {selectedMonth === "all" ? "All Months" : "All"}
+              </button>
+            </div>
+
             <select
               aria-label="Currency"
               value={state.currency}
@@ -1048,6 +1165,23 @@ export default function BudgetPlannerApp() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {selectedMonth !== "all" &&
+                analytics.missingRecurringBills.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleCarryOverRecurringToMonth}
+                    className="rounded-xl border border-purple-500/40 bg-purple-500/15 hover:bg-purple-500/25 px-3 py-1.5 text-xs font-semibold text-purple-200 cursor-pointer"
+                    title="Copy your recurring bills from previous months into this month in 1 click"
+                  >
+                    ⟳ Carry Over {analytics.missingRecurringBills.length}{" "}
+                    Recurring Bill(s) (
+                    {formatMoney(
+                      analytics.missingRecurringTotal,
+                      state.currency
+                    )}
+                    ) to {selectedMonth}
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => incomeDialogRef.current?.showModal()}
@@ -2096,12 +2230,31 @@ export default function BudgetPlannerApp() {
                             {tx.date}
                           </td>
                           <td className="p-3 font-medium text-white">
-                            {tx.cleanMerchant}
-                            {tx.isRecurring && (
-                              <span className="ml-2 rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] text-purple-300">
-                                Recurring
-                              </span>
-                            )}
+                            <span>{tx.cleanMerchant}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setState((prev) => ({
+                                  ...prev,
+                                  transactions: prev.transactions.map((item) =>
+                                    item.id === tx.id
+                                      ? {
+                                          ...item,
+                                          isRecurring: !item.isRecurring,
+                                        }
+                                      : item
+                                  ),
+                                }))
+                              }
+                              className={`ml-2 rounded px-1.5 py-0.5 text-[10px] cursor-pointer ${
+                                tx.isRecurring
+                                  ? "bg-purple-500/20 text-purple-300 font-semibold"
+                                  : "bg-slate-800/80 text-slate-500 hover:text-slate-300"
+                              }`}
+                              title="Click to toggle whether this bill repeats every month"
+                            >
+                              {tx.isRecurring ? "⟳ Recurring" : "+ Recurring"}
+                            </button>
                           </td>
                           <td className="p-3 text-slate-300">
                             {cardName || "Checking / Debit"}

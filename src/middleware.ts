@@ -1,7 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
 
-const PUBLIC_PATHS = ["/login", "/api/auth/login", "/robots.txt", "/manifest.json", "/icon.svg"];
+const PUBLIC_PATHS = [
+  "/login",
+  "/api/auth/login",
+  "/robots.txt",
+  "/manifest.json",
+  "/icon.svg",
+  "/icon.png",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/apple-icon.png",
+  "/apple-touch-icon.png",
+  "/apple-touch-icon-precomposed.png",
+  "/favicon-32x32.png",
+];
 
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;

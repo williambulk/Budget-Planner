@@ -6,11 +6,14 @@ import {
   CreditCardDebt,
   CurrencyCode,
   INITIAL_PLANNER_STATE,
+  IncomeFrequency,
+  IncomeSource,
   MerchantRule,
   PayoffStrategy,
   PlannerState,
   Transaction,
   TransactionType,
+  getMonthlyIncomeMultiplier,
 } from "@/lib/types";
 import {
   computeDedupHash,
@@ -56,6 +59,13 @@ export default function BudgetPlannerApp() {
   const [newCardApr, setNewCardApr] = useState("");
   const [newCardMin, setNewCardMin] = useState("");
   const [newCardLimit, setNewCardLimit] = useState("");
+
+  // Add Income / Paycheck Modal (<dialog>) state
+  const incomeDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [newIncomeName, setNewIncomeName] = useState("");
+  const [newIncomeAmount, setNewIncomeAmount] = useState("");
+  const [newIncomeFreq, setNewIncomeFreq] =
+    useState<IncomeFrequency>("bi_weekly_2x");
 
   // Statement / Screenshot Import state
   const [importTargetCardId, setImportTargetCardId] = useState<string>(
@@ -205,13 +215,33 @@ export default function BudgetPlannerApp() {
       spendByMerchant.set(tx.cleanMerchant, mEntry);
     }
 
-    const effectiveIncome = Math.max(state.monthlyTakeHomeIncome, loggedIncome);
+    const incomeFromSources = (state.incomeSources || []).reduce(
+      (sum, src) =>
+        sum + src.amount * getMonthlyIncomeMultiplier(src.frequency),
+      0
+    );
+    const basePlannedIncome =
+      (state.incomeSources && state.incomeSources.length > 0
+        ? incomeFromSources
+        : state.monthlyTakeHomeIncome) || 0;
+    const effectiveIncome = Math.max(basePlannedIncome, loggedIncome);
     const totalCommittedMinimums = debtSim.totalMinimumPayments;
     const availableSurplus =
       effectiveIncome -
       fixedEssentials -
       flexibleSpend -
       totalCommittedMinimums;
+
+    const plannedFixedBudget = state.categories
+      .filter((c) => c.bucket === "essential_fixed")
+      .reduce((sum, c) => sum + (c.monthlySoftTarget || 0), 0);
+    const plannedFlexibleBudget = state.categories
+      .filter((c) => c.bucket === "flexible_spend")
+      .reduce((sum, c) => sum + (c.monthlySoftTarget || 0), 0);
+    const totalPlannedCategoryBudget =
+      plannedFixedBudget + plannedFlexibleBudget;
+    const plannedSurplusAfterBudget =
+      effectiveIncome - totalPlannedCategoryBudget - totalCommittedMinimums;
 
     // Day-of-month pacing (% of month elapsed)
     const now = new Date();
@@ -249,12 +279,18 @@ export default function BudgetPlannerApp() {
 
     return {
       effectiveIncome,
+      loggedIncome,
+      incomeFromSources,
       totalExpenses,
       fixedEssentials,
       flexibleSpend,
       interestChargesThisMonth,
       debtPaymentsLogged,
       availableSurplus,
+      plannedFixedBudget,
+      plannedFlexibleBudget,
+      totalPlannedCategoryBudget,
+      plannedSurplusAfterBudget,
       monthElapsedPct,
       categoryBreakdowns,
       topMerchants,
@@ -380,6 +416,63 @@ export default function BudgetPlannerApp() {
     setNewCardMin("");
     setNewCardLimit("");
     cardDialogRef.current?.close();
+  }
+
+  // Add new income source / paycheck handler
+  function handleAddIncomeSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const amount = parseFloat(newIncomeAmount);
+    if (!newIncomeName.trim() || !Number.isFinite(amount) || amount <= 0) {
+      return;
+    }
+
+    const src: IncomeSource = {
+      id: `inc-${Date.now()}`,
+      name: newIncomeName.trim(),
+      amount: Math.max(0, amount),
+      frequency: newIncomeFreq,
+    };
+
+    setState((prev) => {
+      const nextSources = [...(prev.incomeSources || []), src];
+      const nextMonthly = Math.round(
+        nextSources.reduce(
+          (sum, item) =>
+            sum + item.amount * getMonthlyIncomeMultiplier(item.frequency),
+          0
+        )
+      );
+      return {
+        ...prev,
+        incomeSources: nextSources,
+        monthlyTakeHomeIncome: nextMonthly,
+      };
+    });
+
+    setNewIncomeName("");
+    setNewIncomeAmount("");
+    incomeDialogRef.current?.close();
+  }
+
+  function handleRemoveIncomeSource(id: string) {
+    setState((prev) => {
+      const nextSources = (prev.incomeSources || []).filter(
+        (item) => item.id !== id
+      );
+      const nextMonthly = Math.round(
+        nextSources.reduce(
+          (sum, item) =>
+            sum + item.amount * getMonthlyIncomeMultiplier(item.frequency),
+          0
+        )
+      );
+      return {
+        ...prev,
+        incomeSources: nextSources,
+        monthlyTakeHomeIncome:
+          nextSources.length > 0 ? nextMonthly : prev.monthlyTakeHomeIncome,
+      };
+    });
   }
 
   // File upload handler (CSV / OFX locally, or Screenshot / PDF via Gemini Multimodal)
@@ -687,6 +780,7 @@ export default function BudgetPlannerApp() {
     setState((prev) => ({
       ...prev,
       monthlyTakeHomeIncome: 0,
+      incomeSources: [],
       extraMonthlyDebtBudget: 0,
       creditCards: [],
       savingsGoals: prev.savingsGoals.map((g) => ({
@@ -839,18 +933,26 @@ export default function BudgetPlannerApp() {
       <main className="mx-auto max-w-7xl px-4 pt-6 space-y-6">
         {/* Top 4-Bucket Cashflow Waterfall Summary */}
         <section className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                Monthly Take-Home
+          <div className="rounded-2xl border border-emerald-500/30 bg-slate-900/80 p-4">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-300">
+                Monthly Earnings
               </span>
-              <span className="text-[10px] text-emerald-400">Editable</span>
+              <button
+                type="button"
+                onClick={() => incomeDialogRef.current?.showModal()}
+                className="rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 cursor-pointer"
+              >
+                + Add Paycheck
+              </button>
             </div>
-            <div className="mt-1 flex items-baseline gap-1">
+            <div className="mt-2 flex items-center gap-1.5">
+              <span className="text-sm font-bold text-emerald-400">$</span>
               <input
                 type="number"
                 aria-label="Monthly Take-Home Income"
-                value={state.monthlyTakeHomeIncome}
+                placeholder="Enter monthly net"
+                value={state.monthlyTakeHomeIncome || ""}
                 onChange={(e) =>
                   setState((prev) => ({
                     ...prev,
@@ -860,11 +962,13 @@ export default function BudgetPlannerApp() {
                     ),
                   }))
                 }
-                className="w-full bg-transparent text-xl font-bold text-white focus:outline-none border-b border-transparent focus:border-emerald-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-lg font-bold text-white focus:outline-none focus:border-emerald-500"
               />
             </div>
-            <p className="mt-1 text-[11px] text-slate-400">
-              Base monthly cashflow
+            <p className="mt-1.5 text-[11px] text-slate-400">
+              {analytics.loggedIncome > 0
+                ? `${formatMoney(analytics.loggedIncome, state.currency)} logged in ledger`
+                : "Type monthly net or add paychecks"}
             </p>
           </div>
 
@@ -908,18 +1012,186 @@ export default function BudgetPlannerApp() {
 
           <div className="col-span-2 lg:col-span-1 rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4">
             <span className="text-[11px] font-medium uppercase tracking-wider text-emerald-300">
-              Debt-Free Target
+              Leftover Cashflow
             </span>
-            <p className="mt-1 text-xl font-bold text-emerald-400">
-              {debtSim.debtFreeDateLabel}
+            <p
+              className={`mt-1 text-xl font-bold ${
+                analytics.availableSurplus >= 0
+                  ? "text-emerald-400"
+                  : "text-rose-400"
+              }`}
+            >
+              {formatMoney(analytics.availableSurplus, state.currency)}
+              <span className="text-xs font-normal text-slate-400">/mo</span>
             </p>
             <p className="mt-1 text-[11px] text-emerald-200/80">
-              Saves{" "}
-              <strong>
-                {formatMoney(debtSim.interestSavedVsMinimum, state.currency)}
-              </strong>{" "}
-              vs. minimums
+              Debt-Free: <strong>{debtSim.debtFreeDateLabel}</strong>
             </p>
+          </div>
+        </section>
+
+        {/* Income vs. Expenses & Budget Cashflow Planner */}
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <span>Income vs. Expenses &amp; Budget Cashflow</span>
+                <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[10px] font-normal text-slate-300">
+                  Earnings − (Expenses + Card Minimums) = Surplus for Debt &amp;
+                  Savings
+                </span>
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Add your paychecks or monthly take-home to see your real
+                leftover cashflow and channel it directly into debt payoff.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => incomeDialogRef.current?.showModal()}
+                className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 cursor-pointer"
+              >
+                + Add Paycheck / Income Stream
+              </button>
+              {analytics.availableSurplus > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setState((prev) => ({
+                      ...prev,
+                      extraMonthlyDebtBudget: Math.max(
+                        0,
+                        Math.round(analytics.availableSurplus / 25) * 25
+                      ),
+                    }))
+                  }
+                  className="rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3 py-1.5 text-xs cursor-pointer"
+                  title="Set your Extra Monthly Debt Boost slider to your actual leftover surplus"
+                >
+                  Apply {formatMoney(analytics.availableSurplus, state.currency)}{" "}
+                  Surplus to Debt Boost
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Listed Paychecks / Income Sources */}
+          {state.incomeSources && state.incomeSources.length > 0 && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              {state.incomeSources.map((src) => {
+                const monthlyEq =
+                  src.amount * getMonthlyIncomeMultiplier(src.frequency);
+                const freqLabels: Record<IncomeFrequency, string> = {
+                  bi_weekly_2x: "Bi-Weekly (2x/mo)",
+                  bi_weekly_avg: "Bi-Weekly (26/12 avg)",
+                  semi_monthly: "Semi-Monthly (2x/mo)",
+                  monthly: "Monthly",
+                  weekly: "Weekly (4x/mo)",
+                  one_time: "One-Time / Extra",
+                };
+                return (
+                  <div
+                    key={src.id}
+                    className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-slate-950 px-3 py-1.5 text-xs"
+                  >
+                    <span className="font-semibold text-white">{src.name}:</span>
+                    <span className="text-emerald-400 font-bold">
+                      {formatMoney(src.amount, state.currency)}
+                    </span>
+                    <span className="text-slate-400 text-[11px]">
+                      ({freqLabels[src.frequency]} ={" "}
+                      {formatMoney(monthlyEq, state.currency)}/mo)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveIncomeSource(src.id)}
+                      className="text-slate-500 hover:text-rose-400 ml-1 cursor-pointer"
+                      title="Remove income source"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* 4-Bucket Cashflow Comparison Grid */}
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+              <span className="text-[11px] text-slate-400 block">
+                1. Total Monthly Earnings
+              </span>
+              <span className="text-base font-bold text-emerald-400 mt-0.5 block">
+                +{formatMoney(analytics.effectiveIncome, state.currency)}
+              </span>
+              <span className="text-[10px] text-slate-500">
+                100% of incoming cashflow
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+              <span className="text-[11px] text-slate-400 block">
+                2. Fixed Essentials
+              </span>
+              <span className="text-base font-bold text-sky-400 mt-0.5 block">
+                -{formatMoney(analytics.fixedEssentials, state.currency)}
+              </span>
+              <span className="text-[10px] text-slate-500">
+                Planned budget:{" "}
+                {formatMoney(analytics.plannedFixedBudget, state.currency)}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+              <span className="text-[11px] text-slate-400 block">
+                3. Flexible Lifestyle
+              </span>
+              <span className="text-base font-bold text-amber-400 mt-0.5 block">
+                -{formatMoney(analytics.flexibleSpend, state.currency)}
+              </span>
+              <span className="text-[10px] text-slate-500">
+                Planned budget:{" "}
+                {formatMoney(analytics.plannedFlexibleBudget, state.currency)}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+              <span className="text-[11px] text-slate-400 block">
+                4. Card Min. Payments
+              </span>
+              <span className="text-base font-bold text-rose-400 mt-0.5 block">
+                -{formatMoney(debtSim.totalMinimumPayments, state.currency)}
+              </span>
+              <span className="text-[10px] text-slate-500">
+                Required across {state.creditCards.length} card(s)
+              </span>
+            </div>
+
+            <div className="col-span-2 md:col-span-1 rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3">
+              <span className="text-[11px] text-emerald-300 block">
+                = Net Cashflow Surplus
+              </span>
+              <span
+                className={`text-base font-bold mt-0.5 block ${
+                  analytics.availableSurplus >= 0
+                    ? "text-emerald-400"
+                    : "text-rose-400"
+                }`}
+              >
+                {analytics.availableSurplus >= 0 ? "+" : ""}
+                {formatMoney(analytics.availableSurplus, state.currency)}
+              </span>
+              <span className="text-[10px] text-slate-400">
+                Planned surplus:{" "}
+                {formatMoney(
+                  analytics.plannedSurplusAfterBudget,
+                  state.currency
+                )}
+              </span>
+            </div>
           </div>
         </section>
 
@@ -1514,14 +1786,32 @@ export default function BudgetPlannerApp() {
                             </span>
                           )}
                         </div>
-                        <div className="text-slate-300">
+                        <div className="flex items-center gap-1.5 text-slate-300">
                           <strong>
                             {formatMoney(cat.spent, state.currency)}
-                          </strong>{" "}
-                          <span className="text-slate-500">
-                            /{" "}
-                            {formatMoney(cat.monthlySoftTarget, state.currency)}
-                          </span>
+                          </strong>
+                          <span className="text-slate-500">/</span>
+                          <input
+                            type="number"
+                            aria-label={`${cat.name} monthly target`}
+                            value={cat.monthlySoftTarget}
+                            onChange={(e) => {
+                              const nextTarget = Math.max(
+                                0,
+                                Number(e.target.value) || 0
+                              );
+                              setState((prev) => ({
+                                ...prev,
+                                categories: prev.categories.map((item) =>
+                                  item.id === cat.id
+                                    ? { ...item, monthlySoftTarget: nextTarget }
+                                    : item
+                                ),
+                              }));
+                            }}
+                            className="w-20 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right text-xs font-semibold text-slate-200 focus:border-emerald-500 focus:outline-none"
+                            title="Edit monthly budget target for this category"
+                          />
                         </div>
                       </div>
 
@@ -2201,6 +2491,89 @@ export default function BudgetPlannerApp() {
             className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3 transition cursor-pointer"
           >
             Add Card to Simulator
+          </button>
+        </form>
+      </dialog>
+
+      {/* Native HTML <dialog> for Adding a Paycheck / Income Source */}
+      <dialog
+        ref={incomeDialogRef}
+        className="m-auto w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-slate-100 shadow-2xl"
+      >
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-base font-bold text-white">
+            Add Paycheck or Income Source
+          </h3>
+          <button
+            type="button"
+            onClick={() => incomeDialogRef.current?.close()}
+            className="text-slate-400 hover:text-white text-sm cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={handleAddIncomeSubmit} className="space-y-4 text-xs">
+          <div>
+            <label className="block text-slate-400 mb-1">
+              Income Source Name
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="e.g., Main Job Paycheck, Partner Income, Freelance"
+              value={newIncomeName}
+              onChange={(e) => setNewIncomeName(e.target.value)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Net Take-Home Amount ($)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                required
+                placeholder="2200"
+                value={newIncomeAmount}
+                onChange={(e) => setNewIncomeAmount(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white font-bold"
+              />
+            </div>
+
+            <div>
+              <label className="block text-slate-400 mb-1">Pay Frequency</label>
+              <select
+                value={newIncomeFreq}
+                onChange={(e) =>
+                  setNewIncomeFreq(e.target.value as IncomeFrequency)
+                }
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              >
+                <option value="bi_weekly_2x">
+                  Bi-Weekly (2 Paychecks / Mo)
+                </option>
+                <option value="bi_weekly_avg">
+                  Bi-Weekly (26 Paychecks / 12 Avg)
+                </option>
+                <option value="semi_monthly">
+                  Semi-Monthly (1st &amp; 15th)
+                </option>
+                <option value="monthly">Monthly (1x / Mo)</option>
+                <option value="weekly">Weekly (4x / Mo)</option>
+                <option value="one_time">One-Time / Extra This Month</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3 transition cursor-pointer"
+          >
+            Add Income to Monthly Plan
           </button>
         </form>
       </dialog>

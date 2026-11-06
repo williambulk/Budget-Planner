@@ -16,6 +16,38 @@ export type TransactionType =
   | "interest_charge"
   | "transfer";
 
+export type IncomeFrequency =
+  | "monthly"
+  | "semi_monthly"
+  | "bi_weekly_2x"
+  | "bi_weekly_avg"
+  | "weekly"
+  | "one_time";
+
+export interface IncomeSource {
+  id: string;
+  name: string; // e.g., "Primary Salary", "Partner Paycheck", "Freelance / Bonus"
+  amount: number; // Net take-home per paycheck/deposit
+  frequency: IncomeFrequency;
+}
+
+export function getMonthlyIncomeMultiplier(freq: IncomeFrequency): number {
+  switch (freq) {
+    case "monthly":
+    case "one_time":
+      return 1;
+    case "semi_monthly":
+    case "bi_weekly_2x":
+      return 2;
+    case "bi_weekly_avg":
+      return 26 / 12;
+    case "weekly":
+      return 4;
+    default:
+      return 1;
+  }
+}
+
 export interface CreditCardDebt {
   id: string;
   name: string; // e.g., "TD Cash Back Visa", "RBC Avion", "Scotiabank Scene+"
@@ -86,6 +118,7 @@ export interface AiCoachReport {
 export interface PlannerState {
   currency: CurrencyCode;
   monthlyTakeHomeIncome: number;
+  incomeSources?: IncomeSource[];
   strategy: PayoffStrategy;
   extraMonthlyDebtBudget: number;
   creditCards: CreditCardDebt[];

@@ -1,0 +1,18 @@
+{
+  "name": "PulseBudget — Debt Payoff & Cashflow Planner",
+  "short_name": "PulseBudget",
+  "description": "Private, Insight-First Debt Payoff & Cashflow Tracker for Desktop and Mobile",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#10b981",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

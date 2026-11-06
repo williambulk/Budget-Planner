@@ -1,0 +1,2260 @@
+"use client";
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AiCoachReport,
+  CreditCardDebt,
+  CurrencyCode,
+  INITIAL_PLANNER_STATE,
+  MerchantRule,
+  PayoffStrategy,
+  PlannerState,
+  Transaction,
+  TransactionType,
+} from "@/lib/types";
+import {
+  computeDedupHash,
+  formatMoney,
+  sanitizeMerchantText,
+} from "@/lib/privacy";
+import {
+  ParsedStatementRow,
+  matchMerchantLocally,
+  parseStatementFileContent,
+} from "@/lib/parser";
+import { simulateDebtPayoff } from "@/lib/debt-engine";
+
+const LOCAL_STORAGE_KEY = "pulsebudget_planner_state_cad_v1";
+
+type ActiveTab = "debt" | "insights" | "transactions";
+
+export default function BudgetPlannerApp() {
+  const [state, setState] = useState<PlannerState>(INITIAL_PLANNER_STATE);
+  const [hydrated, setHydrated] = useState(false);
+  const [activeTab, setActiveTab] = useState<ActiveTab>("debt");
+  const [syncStatus, setSyncStatus] = useState<
+    "local" | "syncing" | "synced" | "error"
+  >("local");
+
+  // Quick-Add Modal (<dialog>) state
+  const quickAddDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [qaAmount, setQaAmount] = useState("");
+  const [qaMerchant, setQaMerchant] = useState("");
+  const [qaDate, setQaDate] = useState(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [qaType, setQaType] = useState<TransactionType>("expense");
+  const [qaCategoryId, setQaCategoryId] = useState("cat-dining");
+  const [qaCardId, setQaCardId] = useState<string>("");
+  const [qaRecurring, setQaRecurring] = useState(false);
+  const [qaSaveRule, setQaSaveRule] = useState(true);
+
+  // Add Credit Card Modal (<dialog>) state
+  const cardDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [newCardName, setNewCardName] = useState("");
+  const [newCardBalance, setNewCardBalance] = useState("");
+  const [newCardApr, setNewCardApr] = useState("");
+  const [newCardMin, setNewCardMin] = useState("");
+  const [newCardLimit, setNewCardLimit] = useState("");
+
+  // Statement / Screenshot Import state
+  const [importTargetCardId, setImportTargetCardId] = useState<string>(
+    INITIAL_PLANNER_STATE.creditCards[0]?.id || ""
+  );
+  const [stagedRows, setStagedRows] = useState<ParsedStatementRow[]>([]);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importStatusMsg, setImportStatusMsg] = useState<string | null>(null);
+
+  // AI Coach state
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  // Transaction filter state
+  const [txFilterCard, setTxFilterCard] = useState<string>("all");
+  const [txFilterType, setTxFilterType] = useState<string>("all");
+
+  // 1. Load initial state from localStorage, then check cloud sync
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && Array.isArray(parsed.creditCards)) {
+          setState(parsed);
+        }
+      }
+    } catch {
+      // ignore local storage parse errors
+    }
+    setHydrated(true);
+
+    // Check if Supabase cloud snapshot exists
+    fetch("/api/sync")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.cloudEnabled) {
+          if (data.state && Array.isArray(data.state.creditCards)) {
+            setState(data.state);
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data.state));
+          }
+          setSyncStatus("synced");
+        }
+      })
+      .catch(() => {
+        setSyncStatus("local");
+      });
+  }, []);
+
+  // 2. Persist state to localStorage and debounced cloud sync
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // ignore quota error
+    }
+
+    const timer = setTimeout(() => {
+      fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (res?.cloudEnabled && res?.saved) {
+            setSyncStatus("synced");
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+
+    return () => clearTimeout(timer);
+  }, [state, hydrated]);
+
+  // 3. Multi-Card Debt Payoff Simulation
+  const debtSim = useMemo(() => {
+    return simulateDebtPayoff(
+      state.creditCards,
+      state.extraMonthlyDebtBudget,
+      state.strategy,
+      state.savingsGoals
+    );
+  }, [
+    state.creditCards,
+    state.extraMonthlyDebtBudget,
+    state.strategy,
+    state.savingsGoals,
+  ]);
+
+  // 4. Monthly Cashflow & Category Analytics
+  const analytics = useMemo(() => {
+    const categoryMap = new Map(state.categories.map((c) => [c.id, c]));
+    let totalExpenses = 0;
+    let fixedEssentials = 0;
+    let flexibleSpend = 0;
+    let interestChargesThisMonth = 0;
+    let debtPaymentsLogged = 0;
+    let loggedIncome = 0;
+
+    const spendByCategory = new Map<string, number>();
+    const spendByMerchant = new Map<
+      string,
+      { total: number; count: number; isRecurring: boolean }
+    >();
+
+    for (const tx of state.transactions) {
+      if (tx.txType === "income") {
+        loggedIncome += tx.amount;
+        continue;
+      }
+      if (tx.txType === "debt_payment") {
+        debtPaymentsLogged += tx.amount;
+        continue;
+      }
+      if (tx.txType === "interest_charge") {
+        interestChargesThisMonth += tx.amount;
+        continue;
+      }
+      if (tx.txType === "transfer") {
+        continue;
+      }
+
+      // Standard expense
+      totalExpenses += tx.amount;
+      spendByCategory.set(
+        tx.categoryId,
+        (spendByCategory.get(tx.categoryId) || 0) + tx.amount
+      );
+
+      const cat = categoryMap.get(tx.categoryId);
+      if (cat?.bucket === "essential_fixed") {
+        fixedEssentials += tx.amount;
+      } else {
+        flexibleSpend += tx.amount;
+      }
+
+      const mEntry = spendByMerchant.get(tx.cleanMerchant) || {
+        total: 0,
+        count: 0,
+        isRecurring: tx.isRecurring,
+      };
+      mEntry.total += tx.amount;
+      mEntry.count += 1;
+      mEntry.isRecurring = mEntry.isRecurring || tx.isRecurring;
+      spendByMerchant.set(tx.cleanMerchant, mEntry);
+    }
+
+    const effectiveIncome = Math.max(state.monthlyTakeHomeIncome, loggedIncome);
+    const totalCommittedMinimums = debtSim.totalMinimumPayments;
+    const availableSurplus =
+      effectiveIncome -
+      fixedEssentials -
+      flexibleSpend -
+      totalCommittedMinimums;
+
+    // Day-of-month pacing (% of month elapsed)
+    const now = new Date();
+    const daysInMonth = new Date(
+      now.getFullYear(),
+      now.getMonth() + 1,
+      0
+    ).getDate();
+    const monthElapsedPct = Math.min(
+      100,
+      Math.max(5, Math.round((now.getDate() / daysInMonth) * 100))
+    );
+
+    const categoryBreakdowns = state.categories
+      .filter((c) => c.bucket === "essential_fixed" || c.bucket === "flexible_spend")
+      .map((cat) => {
+        const spent = spendByCategory.get(cat.id) || 0;
+        const pctUsed =
+          cat.monthlySoftTarget > 0
+            ? Math.round((spent / cat.monthlySoftTarget) * 100)
+            : 0;
+        return {
+          ...cat,
+          spent,
+          pctUsed,
+          isPacingHot: pctUsed > monthElapsedPct + 15,
+        };
+      })
+      .sort((a, b) => b.spent - a.spent);
+
+    const topMerchants = Array.from(spendByMerchant.entries())
+      .map(([merchant, info]) => ({ merchant, ...info }))
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 8);
+
+    return {
+      effectiveIncome,
+      totalExpenses,
+      fixedEssentials,
+      flexibleSpend,
+      interestChargesThisMonth,
+      debtPaymentsLogged,
+      availableSurplus,
+      monthElapsedPct,
+      categoryBreakdowns,
+      topMerchants,
+    };
+  }, [state, debtSim.totalMinimumPayments]);
+
+  // Quick-Add Transaction handler
+  function handleQuickAddSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const amount = parseFloat(qaAmount);
+    if (!Number.isFinite(amount) || amount <= 0) return;
+
+    const sanitized = sanitizeMerchantText(qaMerchant || "Manual Entry");
+    const matched = matchMerchantLocally(
+      sanitized,
+      qaType,
+      state.merchantRules
+    );
+    const cleanName = qaMerchant.trim() || matched.cleanMerchant;
+    const dedupHash = computeDedupHash(
+      qaDate,
+      amount,
+      sanitized,
+      state.transactions.length
+    );
+
+    const newTx: Transaction = {
+      id: `tx-${Date.now()}`,
+      date: qaDate,
+      amount,
+      txType: qaType,
+      cleanMerchant: cleanName,
+      rawDescription: sanitized.toUpperCase(),
+      categoryId:
+        qaType === "debt_payment" || qaType === "interest_charge"
+          ? "cat-debt-payment"
+          : qaType === "income"
+            ? "cat-income"
+            : qaCategoryId,
+      creditCardId: qaCardId || undefined,
+      dedupHash,
+      isRecurring: qaRecurring,
+      source: "manual",
+    };
+
+    setState((prev) => {
+      // Automatically adjust credit card balance if card is linked
+      const updatedCards = prev.creditCards.map((card) => {
+        if (card.id !== qaCardId) return card;
+        if (qaType === "debt_payment") {
+          return {
+            ...card,
+            currentBalance: Math.max(0, card.currentBalance - amount),
+          };
+        }
+        if (qaType === "expense" || qaType === "interest_charge") {
+          return {
+            ...card,
+            currentBalance: card.currentBalance + amount,
+          };
+        }
+        return card;
+      });
+
+      const updatedRules = [...prev.merchantRules];
+      if (qaSaveRule && qaType === "expense" && cleanName.length >= 3) {
+        const pattern = cleanName.toUpperCase();
+        if (
+          !updatedRules.some((r) => r.matchPattern.toUpperCase() === pattern)
+        ) {
+          updatedRules.push({
+            id: `rule-${Date.now()}`,
+            matchPattern: pattern,
+            cleanMerchant: cleanName,
+            categoryId: qaCategoryId,
+            isRecurring: qaRecurring,
+          });
+        }
+      }
+
+      return {
+        ...prev,
+        creditCards: updatedCards,
+        merchantRules: updatedRules,
+        transactions: [newTx, ...prev.transactions],
+      };
+    });
+
+    setQaAmount("");
+    setQaMerchant("");
+    quickAddDialogRef.current?.close();
+  }
+
+  // Add new credit card handler
+  function handleAddCardSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const balance = parseFloat(newCardBalance);
+    const apr = parseFloat(newCardApr);
+    const minPay = parseFloat(newCardMin);
+    const limit = parseFloat(newCardLimit);
+
+    if (!newCardName.trim() || !Number.isFinite(balance)) return;
+
+    const card: CreditCardDebt = {
+      id: `card-${Date.now()}`,
+      name: newCardName.trim(),
+      currentBalance: Math.max(0, balance),
+      apr: Number.isFinite(apr) ? apr : 24.99,
+      minimumPayment: Number.isFinite(minPay)
+        ? minPay
+        : Math.max(25, Math.round(balance * 0.03)),
+      creditLimit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      creditCards: [...prev.creditCards, card],
+    }));
+
+    setNewCardName("");
+    setNewCardBalance("");
+    setNewCardApr("");
+    setNewCardMin("");
+    setNewCardLimit("");
+    cardDialogRef.current?.close();
+  }
+
+  // File upload handler (CSV / OFX locally, or Screenshot / PDF via Gemini Multimodal)
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setImportLoading(true);
+    setImportStatusMsg(null);
+
+    const existingHashes = new Set(state.transactions.map((t) => t.dedupHash));
+    const isCardStatement = Boolean(importTargetCardId);
+
+    try {
+      const lowerName = file.name.toLowerCase();
+      if (
+        lowerName.endsWith(".csv") ||
+        lowerName.endsWith(".ofx") ||
+        lowerName.endsWith(".qfx") ||
+        file.type === "text/csv"
+      ) {
+        const text = await file.text();
+        const rows = parseStatementFileContent(text, {
+          isCreditCardStatement: isCardStatement,
+          rules: state.merchantRules,
+          existingDedupHashes: existingHashes,
+        });
+        setStagedRows(rows);
+        const dupCount = rows.filter((r) => r.isDuplicate).length;
+        setImportStatusMsg(
+          `Parsed ${rows.length} row(s) locally (0 tokens used). ${dupCount} duplicate(s) automatically flagged.`
+        );
+      } else if (
+        file.type.startsWith("image/") ||
+        file.type === "application/pdf"
+      ) {
+        // Convert image screenshot or PDF statement to base64 and extract via Gemini 3.8 Flash
+        const arrayBuffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(arrayBuffer);
+        let binary = "";
+        for (let i = 0; i < bytes.byteLength; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        const base64Data = btoa(binary);
+
+        const res = await fetch("/api/gemini", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "extract_statement_media",
+            base64Data,
+            mimeType: file.type,
+            categories: state.categories.map((c) => ({
+              id: c.id,
+              name: c.name,
+            })),
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Failed to extract screenshot/PDF");
+        }
+
+        const extracted: ParsedStatementRow[] = (
+          data.transactions || []
+        ).map(
+          (
+            item: {
+              date: string;
+              clean_merchant: string;
+              amount: number;
+              tx_type: TransactionType;
+              category_id: string;
+              is_recurring: boolean;
+            },
+            idx: number
+          ) => {
+            const sanitized = sanitizeMerchantText(item.clean_merchant || "");
+            const dedupHash = computeDedupHash(
+              item.date,
+              item.amount,
+              sanitized,
+              idx
+            );
+            return {
+              date: item.date,
+              amount: Math.abs(Number(item.amount) || 0),
+              txType: item.tx_type || "expense",
+              rawDescription: sanitized,
+              cleanMerchant: sanitized,
+              categoryId: item.category_id || "cat-shopping",
+              isRecurring: Boolean(item.is_recurring),
+              matchedByRule: true,
+              dedupHash,
+              isDuplicate: existingHashes.has(dedupHash),
+            };
+          }
+        );
+
+        setStagedRows(extracted);
+        setImportStatusMsg(
+          `Extracted ${extracted.length} transaction(s) from ${file.name} via Gemini 3.8 Flash (store: false).`
+        );
+      } else {
+        setImportStatusMsg(
+          "Unsupported file format. Upload a CSV, OFX/QFX, PDF, or Screenshot (PNG/JPG/WEBP)."
+        );
+      }
+    } catch (err: unknown) {
+      setImportStatusMsg(
+        err instanceof Error ? err.message : "Error processing file."
+      );
+    } finally {
+      setImportLoading(false);
+      e.target.value = "";
+    }
+  }
+
+  // Batch categorize unknown merchants in staged import using gemini-3.5-flash-lite
+  async function handleBatchCategorizeUnknowns() {
+    const unknowns = stagedRows.filter(
+      (r) => !r.matchedByRule && !r.isDuplicate && r.txType === "expense"
+    );
+    if (unknowns.length === 0) return;
+
+    setImportLoading(true);
+    setImportStatusMsg("Categorizing unknown merchants with Gemini 3.5 Flash-Lite...");
+
+    try {
+      const res = await fetch("/api/gemini", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "categorize_merchants",
+          merchants: unknowns.map((u) => u.rawDescription),
+          categories: state.categories
+            .filter(
+              (c) =>
+                c.bucket === "essential_fixed" || c.bucket === "flexible_spend"
+            )
+            .map((c) => ({ id: c.id, name: c.name })),
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Batch categorization failed");
+      }
+
+      const mappings: Array<{
+        raw_description: string;
+        clean_merchant: string;
+        match_pattern: string;
+        category_id: string;
+        is_recurring: boolean;
+      }> = data.mappings || [];
+
+      const mapByRaw = new Map(
+        mappings.map((m) => [m.raw_description.toUpperCase(), m])
+      );
+
+      setStagedRows((prev) =>
+        prev.map((row) => {
+          const hit = mapByRaw.get(row.rawDescription.toUpperCase());
+          if (!hit) return row;
+          return {
+            ...row,
+            cleanMerchant: hit.clean_merchant || row.cleanMerchant,
+            categoryId: hit.category_id || row.categoryId,
+            isRecurring: Boolean(hit.is_recurring),
+            matchedByRule: true,
+          };
+        })
+      );
+
+      // Save newly learned merchant rules locally so future imports use 0 API tokens
+      const newRules: MerchantRule[] = mappings.map((m, i) => ({
+        id: `rule-ai-${Date.now()}-${i}`,
+        matchPattern: (m.match_pattern || m.clean_merchant).toUpperCase(),
+        cleanMerchant: m.clean_merchant,
+        categoryId: m.category_id,
+        isRecurring: Boolean(m.is_recurring),
+      }));
+
+      setState((prev) => ({
+        ...prev,
+        merchantRules: [...prev.merchantRules, ...newRules],
+      }));
+
+      setImportStatusMsg(
+        `Categorized ${mappings.length} merchant(s) and saved rules to your local cache!`
+      );
+    } catch (err: unknown) {
+      setImportStatusMsg(
+        err instanceof Error ? err.message : "Gemini batch categorization failed."
+      );
+    } finally {
+      setImportLoading(false);
+    }
+  }
+
+  // Commit staged rows into state
+  function handleCommitStagedImport() {
+    const nonDuplicates = stagedRows.filter((r) => !r.isDuplicate);
+    if (nonDuplicates.length === 0) {
+      setStagedRows([]);
+      return;
+    }
+
+    const newTxs: Transaction[] = nonDuplicates.map((r, i) => ({
+      id: `tx-imp-${Date.now()}-${i}`,
+      date: r.date,
+      amount: r.amount,
+      txType: r.txType,
+      cleanMerchant: r.cleanMerchant,
+      rawDescription: r.rawDescription,
+      categoryId: r.categoryId,
+      creditCardId: importTargetCardId || undefined,
+      dedupHash: r.dedupHash,
+      isRecurring: r.isRecurring,
+      source: "csv",
+    }));
+
+    setState((prev) => ({
+      ...prev,
+      transactions: [...newTxs, ...prev.transactions],
+    }));
+
+    setStagedRows([]);
+    setImportStatusMsg(
+      `Imported ${newTxs.length} new transaction(s) successfully.`
+    );
+  }
+
+  // Generate AI Debt & Money Leak Insights (gemini-3.8-flash, store: false)
+  async function handleGenerateAiCoachInsights() {
+    setAiLoading(true);
+    setAiError(null);
+
+    try {
+      const summaryPayload = {
+        currency: state.currency,
+        monthlyTakeHomeIncome: analytics.effectiveIncome,
+        currentExtraMonthlyDebtBudget: state.extraMonthlyDebtBudget,
+        payoffStrategy: state.strategy,
+        projectedMonthsToDebtFree: debtSim.monthsToPayoff,
+        monthlyPureInterestCost: debtSim.monthlyInterestBurn,
+        creditCards: state.creditCards.map((c) => ({
+          label: c.name,
+          balance: c.currentBalance,
+          apr: c.apr,
+          minimumPayment: c.minimumPayment,
+        })),
+        categorySpending: analytics.categoryBreakdowns.map((c) => ({
+          category: c.name,
+          bucket: c.bucket,
+          spentThisMonth: c.spent,
+          monthlySoftTarget: c.monthlySoftTarget,
+        })),
+        topMerchants: analytics.topMerchants,
+      };
+
+      const res = await fetch("/api/gemini", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "generate_debt_insights",
+          summaryPayload,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Could not generate AI insights.");
+      }
+
+      const report: AiCoachReport = data.report;
+      setState((prev) => ({
+        ...prev,
+        latestAiReport: report,
+      }));
+    } catch (err: unknown) {
+      setAiError(
+        err instanceof Error ? err.message : "Failed to generate insights."
+      );
+    } finally {
+      setAiLoading(false);
+    }
+  }
+
+  async function handleLogout() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    window.location.href = "/login";
+  }
+
+  const filteredTransactions = useMemo(() => {
+    return state.transactions.filter((t) => {
+      if (txFilterCard !== "all" && t.creditCardId !== txFilterCard) {
+        return false;
+      }
+      if (txFilterType !== "all" && t.txType !== txFilterType) {
+        return false;
+      }
+      return true;
+    });
+  }, [state.transactions, txFilterCard, txFilterType]);
+
+  return (
+    <div className="min-h-screen pb-24 md:pb-12">
+      {/* Top Navigation & Security Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#090d16]/90 backdrop-blur-md">
+        <div className="mx-auto max-w-7xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 font-bold">
+              $
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-bold tracking-tight text-white">
+                  PulseBudget
+                </h1>
+                <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                  Debt &amp; Savings Accelerator
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 hidden sm:block">
+                Zero-PII Local Sanitizer • Free-Tier Gemini 3.8 • Desktop &amp;
+                Mobile PWA
+              </p>
+            </div>
+          </div>
+
+          {/* Desktop Navigation Tabs */}
+          <nav className="hidden md:flex items-center gap-1 rounded-xl bg-slate-900 border border-slate-800 p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab("debt")}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                activeTab === "debt"
+                  ? "bg-emerald-500 text-slate-950 font-semibold"
+                  : "text-slate-300 hover:text-white"
+              }`}
+            >
+              1. Debt Payoff &amp; Savings
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("insights")}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                activeTab === "insights"
+                  ? "bg-emerald-500 text-slate-950 font-semibold"
+                  : "text-slate-300 hover:text-white"
+              }`}
+            >
+              2. Where Money Went &amp; AI Coach
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("transactions")}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                activeTab === "transactions"
+                  ? "bg-emerald-500 text-slate-950 font-semibold"
+                  : "text-slate-300 hover:text-white"
+              }`}
+            >
+              3. Import Statements &amp; Ledger ({state.transactions.length})
+            </button>
+          </nav>
+
+          {/* Controls: Currency, Sync Status, Quick Add, Lock */}
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="Currency"
+              value={state.currency}
+              onChange={(e) =>
+                setState((prev) => ({
+                  ...prev,
+                  currency: e.target.value as CurrencyCode,
+                }))
+              }
+              className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="CAD">CAD ($)</option>
+              <option value="USD">USD ($)</option>
+              <option value="BRL">BRL (R$)</option>
+              <option value="EUR">EUR (€)</option>
+              <option value="GBP">GBP (£)</option>
+            </select>
+
+            <span
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-400"
+              title="Data is saved locally immediately and synced to Supabase when configured"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  syncStatus === "synced" ? "bg-emerald-400" : "bg-sky-400"
+                }`}
+              />
+              {syncStatus === "synced" ? "Cloud Synced" : "Local Vault"}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQaCardId(state.creditCards[0]?.id || "");
+                quickAddDialogRef.current?.showModal();
+              }}
+              className="rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3 py-1.5 text-xs transition cursor-pointer"
+            >
+              + Quick Add
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-lg border border-slate-800 hover:border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+              title="Lock Session"
+            >
+              Lock
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-4 pt-6 space-y-6">
+        {/* Top 4-Bucket Cashflow Waterfall Summary */}
+        <section className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                Monthly Take-Home
+              </span>
+              <span className="text-[10px] text-emerald-400">Editable</span>
+            </div>
+            <div className="mt-1 flex items-baseline gap-1">
+              <input
+                type="number"
+                aria-label="Monthly Take-Home Income"
+                value={state.monthlyTakeHomeIncome}
+                onChange={(e) =>
+                  setState((prev) => ({
+                    ...prev,
+                    monthlyTakeHomeIncome: Math.max(
+                      0,
+                      Number(e.target.value) || 0
+                    ),
+                  }))
+                }
+                className="w-full bg-transparent text-xl font-bold text-white focus:outline-none border-b border-transparent focus:border-emerald-500"
+              />
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Base monthly cashflow
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+              Total Card Debt
+            </span>
+            <p className="mt-1 text-xl font-bold text-rose-400">
+              {formatMoney(debtSim.totalInitialDebt, state.currency)}
+            </p>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Across {state.creditCards.length} credit card(s)
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+              Pure Interest Burn
+            </span>
+            <p className="mt-1 text-xl font-bold text-amber-400">
+              {formatMoney(debtSim.monthlyInterestBurn, state.currency)}
+              <span className="text-xs font-normal text-slate-400">/mo</span>
+            </p>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Cost of carrying balances
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+              Spending Logged
+            </span>
+            <p className="mt-1 text-xl font-bold text-sky-400">
+              {formatMoney(analytics.totalExpenses, state.currency)}
+            </p>
+            <p className="mt-1 text-[11px] text-slate-400">
+              {formatMoney(analytics.flexibleSpend, state.currency)} in flexible
+              wants
+            </p>
+          </div>
+
+          <div className="col-span-2 lg:col-span-1 rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-emerald-300">
+              Debt-Free Target
+            </span>
+            <p className="mt-1 text-xl font-bold text-emerald-400">
+              {debtSim.debtFreeDateLabel}
+            </p>
+            <p className="mt-1 text-[11px] text-emerald-200/80">
+              Saves{" "}
+              <strong>
+                {formatMoney(debtSim.interestSavedVsMinimum, state.currency)}
+              </strong>{" "}
+              vs. minimums
+            </p>
+          </div>
+        </section>
+
+        {/* ================================================================= */}
+        {/* TAB 1: MULTI-CARD DEBT PAYOFF & SAVINGS COMMAND CENTER            */}
+        {/* ================================================================= */}
+        {activeTab === "debt" && (
+          <div className="space-y-6">
+            {/* Strategy & Extra Payment Simulator Card */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 border-b border-slate-800">
+                <div>
+                  <h2 className="text-lg font-bold text-white">
+                    Multi-Card Debt Payoff &amp; Savings Simulator
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Compare strategies to crush your credit cards while keeping
+                    a starter emergency buffer so you never have to swipe again.
+                  </p>
+                </div>
+
+                {/* Strategy Selector Pills */}
+                <div className="flex flex-wrap gap-1.5 rounded-xl bg-slate-950 p-1.5 border border-slate-800">
+                  {(
+                    [
+                      {
+                        id: "hybrid",
+                        label: "Hybrid (Buffer + Avalanche)",
+                        badge: "Recommended",
+                      },
+                      {
+                        id: "avalanche",
+                        label: "Avalanche (Highest APR)",
+                        badge: "Max Savings",
+                      },
+                      {
+                        id: "snowball",
+                        label: "Snowball (Lowest Balance)",
+                        badge: "Fastest Wins",
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        setState((prev) => ({ ...prev, strategy: opt.id }))
+                      }
+                      className={`px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                        state.strategy === opt.id
+                          ? "bg-emerald-500 text-slate-950 font-semibold"
+                          : "text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Extra Payment Slider + Impact Metrics */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pt-6 items-center">
+                <div className="lg:col-span-5 space-y-4">
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+                    <div className="flex items-center justify-between mb-2">
+                      <label
+                        htmlFor="extra-slider"
+                        className="text-xs font-semibold uppercase tracking-wider text-slate-300"
+                      >
+                        Extra Monthly Debt &amp; Buffer Boost
+                      </label>
+                      <span className="text-base font-bold text-emerald-400">
+                        +
+                        {formatMoney(
+                          state.extraMonthlyDebtBudget,
+                          state.currency
+                        )}
+                        /mo
+                      </span>
+                    </div>
+
+                    <input
+                      id="extra-slider"
+                      type="range"
+                      min={0}
+                      max={2000}
+                      step={25}
+                      value={state.extraMonthlyDebtBudget}
+                      onChange={(e) =>
+                        setState((prev) => ({
+                          ...prev,
+                          extraMonthlyDebtBudget: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full accent-emerald-500 cursor-pointer"
+                    />
+
+                    <div className="flex justify-between text-[11px] text-slate-500 mt-1">
+                      <span>Minimums Only ($0 extra)</span>
+                      <span>
+                        Total Monthly Commitment:{" "}
+                        <strong className="text-slate-200">
+                          {formatMoney(
+                            debtSim.totalMinimumPayments +
+                              state.extraMonthlyDebtBudget,
+                            state.currency
+                          )}
+                          /mo
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+                      <span className="text-[11px] text-slate-400">
+                        Time Shaved Off Debt
+                      </span>
+                      <p className="text-lg font-bold text-emerald-400 mt-0.5">
+                        {debtSim.monthsSavedVsMinimum} months faster
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {debtSim.monthsToPayoff} mos vs.{" "}
+                        {debtSim.baselineMonthsMinimumOnly} mos on minimums
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+                      <span className="text-[11px] text-slate-400">
+                        Total Interest Saved
+                      </span>
+                      <p className="text-lg font-bold text-emerald-400 mt-0.5">
+                        {formatMoney(
+                          debtSim.interestSavedVsMinimum,
+                          state.currency
+                        )}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Total interest:{" "}
+                        {formatMoney(debtSim.totalInterestPaid, state.currency)}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Native SVG Payoff Trajectory Chart */}
+                <div className="lg:col-span-7 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+                  <div className="flex items-center justify-between mb-3">
+                    <span className="text-xs font-semibold text-slate-300">
+                      Projected Debt Elimination &amp; Starter Buffer Trajectory
+                    </span>
+                    <div className="flex items-center gap-4 text-[11px]">
+                      <span className="flex items-center gap-1.5 text-rose-400">
+                        <span className="h-2 w-2 rounded-full bg-rose-400" />
+                        Remaining Card Debt
+                      </span>
+                      <span className="flex items-center gap-1.5 text-emerald-400">
+                        <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                        Starter Buffer
+                      </span>
+                    </div>
+                  </div>
+                  <PayoffSvgChart
+                    timeline={debtSim.timeline}
+                    currency={state.currency}
+                  />
+                </div>
+              </div>
+            </section>
+
+            {/* Credit Cards Priority Stack & Starter Savings Goals */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              {/* Left 2 Columns: Credit Cards */}
+              <div className="lg:col-span-2 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-bold text-white">
+                      Your Credit Cards (Ordered by{" "}
+                      {state.strategy === "snowball"
+                        ? "Lowest Balance First"
+                        : "Highest APR First"}
+                      )
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Pay minimums on all cards, and channel every extra dollar
+                      into Card #1 until it hits $0.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => cardDialogRef.current?.showModal()}
+                    className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 cursor-pointer"
+                  >
+                    + Add Credit Card
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  {debtSim.cardMilestones.map((milestone) => {
+                    const card = state.creditCards.find(
+                      (c) => c.id === milestone.cardId
+                    );
+                    if (!card) return null;
+                    const monthlyInterest =
+                      (card.currentBalance * (card.apr / 100)) / 12;
+                    const utilization =
+                      card.creditLimit && card.creditLimit > 0
+                        ? Math.round(
+                            (card.currentBalance / card.creditLimit) * 100
+                          )
+                        : null;
+
+                    return (
+                      <div
+                        key={card.id}
+                        className={`rounded-2xl border p-4 transition ${
+                          milestone.priorityOrder === 1
+                            ? "border-emerald-500/50 bg-slate-900/95 shadow-lg shadow-emerald-950/20"
+                            : "border-slate-800 bg-slate-900/60"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
+                                milestone.priorityOrder === 1
+                                  ? "bg-emerald-500 text-slate-950"
+                                  : "bg-slate-800 text-slate-300"
+                              }`}
+                            >
+                              #{milestone.priorityOrder}{" "}
+                              {milestone.priorityOrder === 1
+                                ? "Attack Target"
+                                : "Pay Minimum"}
+                            </span>
+                            <div>
+                              <h4 className="text-sm font-bold text-white">
+                                {card.name}
+                              </h4>
+                              <p className="text-[11px] text-slate-400">
+                                Projected Paid Off:{" "}
+                                <strong className="text-emerald-300">
+                                  {milestone.paidOffDateLabel}
+                                </strong>{" "}
+                                ({milestone.paidOffMonthIndex} mos)
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <span className="rounded-lg bg-rose-500/15 border border-rose-500/30 px-2.5 py-1 text-xs font-semibold text-rose-300">
+                              {card.apr}% APR
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setState((prev) => ({
+                                  ...prev,
+                                  creditCards: prev.creditCards.filter(
+                                    (c) => c.id !== card.id
+                                  ),
+                                }))
+                              }
+                              className="text-xs text-slate-500 hover:text-rose-400 px-1.5 py-1 cursor-pointer"
+                              title="Remove card"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-800/80 text-xs">
+                          <div>
+                            <span className="text-[11px] text-slate-400 block">
+                              Current Balance
+                            </span>
+                            <input
+                              type="number"
+                              aria-label={`${card.name} balance`}
+                              value={card.currentBalance}
+                              onChange={(e) => {
+                                const val = Math.max(
+                                  0,
+                                  Number(e.target.value) || 0
+                                );
+                                setState((prev) => ({
+                                  ...prev,
+                                  creditCards: prev.creditCards.map((c) =>
+                                    c.id === card.id
+                                      ? { ...c, currentBalance: val }
+                                      : c
+                                  ),
+                                }));
+                              }}
+                              className="mt-0.5 w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-bold text-white"
+                            />
+                          </div>
+
+                          <div>
+                            <span className="text-[11px] text-slate-400 block">
+                              Min. Payment
+                            </span>
+                            <input
+                              type="number"
+                              aria-label={`${card.name} minimum payment`}
+                              value={card.minimumPayment}
+                              onChange={(e) => {
+                                const val = Math.max(
+                                  0,
+                                  Number(e.target.value) || 0
+                                );
+                                setState((prev) => ({
+                                  ...prev,
+                                  creditCards: prev.creditCards.map((c) =>
+                                    c.id === card.id
+                                      ? { ...c, minimumPayment: val }
+                                      : c
+                                  ),
+                                }));
+                              }}
+                              className="mt-0.5 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-semibold text-slate-200"
+                            />
+                          </div>
+
+                          <div>
+                            <span className="text-[11px] text-slate-400 block">
+                              Monthly Interest Cost
+                            </span>
+                            <span className="mt-1 block font-semibold text-amber-400">
+                              {formatMoney(monthlyInterest, state.currency)}/mo
+                            </span>
+                          </div>
+
+                          <div>
+                            <span className="text-[11px] text-slate-400 block">
+                              Card Utilization
+                            </span>
+                            <span
+                              className={`mt-1 block font-semibold ${
+                                utilization && utilization > 50
+                                  ? "text-rose-400"
+                                  : "text-emerald-400"
+                              }`}
+                            >
+                              {utilization !== null ? `${utilization}%` : "N/A"}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Right Column: Starter Buffer & Savings Goals */}
+              <div className="space-y-4">
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    Savings &amp; Emergency Shield
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Building a $1,000 starter shield stops unexpected expenses
+                    from forcing you back onto high-APR credit cards.
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  {state.savingsGoals.map((goal) => {
+                    const pct =
+                      goal.targetAmount > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (goal.currentAmount / goal.targetAmount) * 100
+                            )
+                          )
+                        : 0;
+                    return (
+                      <div
+                        key={goal.id}
+                        className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 space-y-3"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-bold text-white block">
+                              {goal.name}
+                            </span>
+                            {goal.isStarterBuffer && (
+                              <span className="text-[10px] text-emerald-400">
+                                Priority Shield in Hybrid Mode
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-xs font-bold text-emerald-400">
+                            {pct}%
+                          </span>
+                        </div>
+
+                        <div className="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-500 transition-all"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between text-xs pt-1">
+                          <div>
+                            <span className="text-[11px] text-slate-400 block">
+                              Saved So Far
+                            </span>
+                            <input
+                              type="number"
+                              aria-label={`${goal.name} current amount`}
+                              value={goal.currentAmount}
+                              onChange={(e) => {
+                                const val = Math.max(
+                                  0,
+                                  Number(e.target.value) || 0
+                                );
+                                setState((prev) => ({
+                                  ...prev,
+                                  savingsGoals: prev.savingsGoals.map((g) =>
+                                    g.id === goal.id
+                                      ? { ...g, currentAmount: val }
+                                      : g
+                                  ),
+                                }));
+                              }}
+                              className="mt-0.5 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-semibold text-emerald-300"
+                            />
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[11px] text-slate-400 block">
+                              Target Goal
+                            </span>
+                            <span className="font-semibold text-slate-200">
+                              {formatMoney(goal.targetAmount, state.currency)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================================================================= */}
+        {/* TAB 2: WHERE DID MY MONEY GO? & GEMINI AI DEBT/LEAK COACH         */}
+        {/* ================================================================= */}
+        {activeTab === "insights" && (
+          <div className="space-y-6">
+            {/* Gemini AI Money Leak & Debt Coach Banner */}
+            <section className="rounded-2xl border border-emerald-500/30 bg-gradient-to-br from-emerald-950/30 via-slate-900 to-slate-900 p-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-md bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                      Gemini 3.8 Flash • Free Tier • store: false
+                    </span>
+                    <span className="text-xs text-slate-400">
+                      Zero-PII Aggregated Analysis
+                    </span>
+                  </div>
+                  <h2 className="text-lg font-bold text-white mt-1">
+                    AI Money Leak Finder &amp; Debt Payoff Coach
+                  </h2>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    Finds hidden spending leaks in your categories and
+                    calculates how many months sooner you will be debt-free by
+                    redirecting them to your highest-APR credit card.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={aiLoading}
+                  onClick={handleGenerateAiCoachInsights}
+                  className="shrink-0 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold px-4 py-2.5 text-xs transition cursor-pointer"
+                >
+                  {aiLoading
+                    ? "Analyzing Spending Leaks..."
+                    : "Analyze Leaks & Accelerate Debt Payoff"}
+                </button>
+              </div>
+
+              {aiError && (
+                <div className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+                  {aiError}
+                </div>
+              )}
+
+              {state.latestAiReport && (
+                <div className="mt-6 space-y-4 pt-5 border-t border-slate-800">
+                  <div>
+                    <h3 className="text-base font-bold text-emerald-300">
+                      {state.latestAiReport.headline}
+                    </h3>
+                    <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                      {state.latestAiReport.summary}
+                    </p>
+                    <p className="text-xs text-amber-300 mt-1.5 font-medium">
+                      Target Focus: {state.latestAiReport.targetCardFocus}
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {state.latestAiReport.leaks.map((leak, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 flex flex-col justify-between"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white">
+                              {leak.title}
+                            </span>
+                            <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-bold text-emerald-400">
+                              Save{" "}
+                              {formatMoney(
+                                leak.estimatedMonthlySavings,
+                                state.currency
+                              )}
+                              /mo
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            Source: {leak.categoryOrMerchant}
+                          </p>
+                          <p className="text-xs text-slate-300 mt-2">
+                            {leak.actionStep}
+                          </p>
+                        </div>
+
+                        <div className="mt-4 pt-3 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
+                          <span className="text-emerald-300 font-semibold">
+                            -{leak.monthsShavedOffDebt} mos off debt
+                          </span>
+                          <span className="text-slate-400">
+                            ~
+                            {formatMoney(
+                              leak.interestSavedEstimate,
+                              state.currency
+                            )}{" "}
+                            interest saved
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Category Burn-Rate Pacing vs. Top Merchants */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="lg:col-span-2 rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-bold text-white">
+                      Where Did My Money Go? (Category Pacing)
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Month elapsed:{" "}
+                      <strong>{analytics.monthElapsedPct}%</strong> — Soft
+                      targets help you spot leaks without rigid YNAB envelopes.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  {analytics.categoryBreakdowns.map((cat) => (
+                    <div key={cat.id} className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 rounded-full"
+                            style={{ backgroundColor: cat.color }}
+                          />
+                          <span className="font-semibold text-slate-200">
+                            {cat.name}
+                          </span>
+                          <span className="text-[10px] rounded bg-slate-800 px-1.5 py-0.5 text-slate-400">
+                            {cat.bucket === "essential_fixed"
+                              ? "Essential"
+                              : "Flexible"}
+                          </span>
+                          {cat.isPacingHot && (
+                            <span className="text-[10px] rounded bg-amber-500/20 text-amber-300 px-1.5 py-0.5 font-medium">
+                              Pacing Fast
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-slate-300">
+                          <strong>
+                            {formatMoney(cat.spent, state.currency)}
+                          </strong>{" "}
+                          <span className="text-slate-500">
+                            /{" "}
+                            {formatMoney(cat.monthlySoftTarget, state.currency)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="relative h-2.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{
+                            width: `${Math.min(100, cat.pctUsed)}%`,
+                            backgroundColor: cat.isPacingHot
+                              ? "#f59e0b"
+                              : cat.color,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Top Merchants & Subscriptions */}
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    Top Merchants &amp; Subscriptions
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Biggest spending destinations this period
+                  </p>
+                </div>
+
+                <div className="space-y-2.5">
+                  {analytics.topMerchants.map((m) => (
+                    <div
+                      key={m.merchant}
+                      className="flex items-center justify-between rounded-xl border border-slate-800/90 bg-slate-950/60 px-3.5 py-2.5 text-xs"
+                    >
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-slate-200">
+                            {m.merchant}
+                          </span>
+                          {m.isRecurring && (
+                            <span className="rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] text-purple-300">
+                              Recurring
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-slate-500">
+                          {m.count} transaction(s)
+                        </span>
+                      </div>
+                      <span className="font-bold text-slate-200">
+                        {formatMoney(m.total, state.currency)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================================================================= */}
+        {/* TAB 3: MULTI-CARD STATEMENT IMPORTER & TRANSACTIONS LEDGER        */}
+        {/* ================================================================= */}
+        {activeTab === "transactions" && (
+          <div className="space-y-6">
+            {/* Statement & Screenshot Dropzone */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-bold text-white">
+                    Smart Statement, PDF &amp; Screenshot Importer
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    No bank login needed. Drop a CSV/OFX statement (parsed 100%
+                    locally) or a screenshot of your credit card app (extracted
+                    via Gemini 3.8 Flash with PII stripped).
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="target-card-select"
+                    className="text-xs text-slate-400"
+                  >
+                    Assign to:
+                  </label>
+                  <select
+                    id="target-card-select"
+                    value={importTargetCardId}
+                    onChange={(e) => setImportTargetCardId(e.target.value)}
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  >
+                    <option value="">Checking / Debit / Cash</option>
+                    {state.creditCards.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        Credit Card: {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <label className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-700 hover:border-emerald-500/60 bg-slate-950/60 p-8 text-center cursor-pointer transition">
+                <input
+                  type="file"
+                  accept=".csv,.ofx,.qfx,.pdf,image/*"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+                <span className="text-sm font-semibold text-emerald-400">
+                  {importLoading
+                    ? "Processing file..."
+                    : "Click or Drop Bank/Card Statement (CSV, OFX, PDF) or Mobile Screenshot"}
+                </span>
+                <span className="text-xs text-slate-400 mt-1">
+                  Auto-detects purchases, interest charges &amp; card payments •
+                  Auto-skips overlapping duplicates
+                </span>
+              </label>
+
+              {importStatusMsg && (
+                <div className="rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-xs text-emerald-300">
+                  {importStatusMsg}
+                </div>
+              )}
+
+              {/* Staged Import Preview Table */}
+              {stagedRows.length > 0 && (
+                <div className="space-y-3 pt-3 border-t border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      Previewing {stagedRows.length} Extracted Rows (
+                      {
+                        stagedRows.filter(
+                          (r) => !r.matchedByRule && r.txType === "expense"
+                        ).length
+                      }{" "}
+                      uncategorized)
+                    </span>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={importLoading}
+                        onClick={handleBatchCategorizeUnknowns}
+                        className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 cursor-pointer"
+                      >
+                        Auto-Categorize Unknowns with Gemini (1 Batch Call)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCommitStagedImport}
+                        className="rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-1.5 text-xs cursor-pointer"
+                      >
+                        Confirm &amp; Import{" "}
+                        {stagedRows.filter((r) => !r.isDuplicate).length} Rows
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-950 text-slate-400 sticky top-0">
+                        <tr>
+                          <th className="p-2.5">Date</th>
+                          <th className="p-2.5">Sanitized Merchant</th>
+                          <th className="p-2.5">Type</th>
+                          <th className="p-2.5">Category</th>
+                          <th className="p-2.5 text-right">Amount</th>
+                          <th className="p-2.5">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {stagedRows.map((r, i) => (
+                          <tr
+                            key={r.dedupHash + i}
+                            className={r.isDuplicate ? "opacity-40" : ""}
+                          >
+                            <td className="p-2.5 text-slate-300">{r.date}</td>
+                            <td className="p-2.5 font-medium text-white">
+                              {r.cleanMerchant}
+                            </td>
+                            <td className="p-2.5 text-slate-300">{r.txType}</td>
+                            <td className="p-2.5">
+                              {state.categories.find(
+                                (c) => c.id === r.categoryId
+                              )?.name || r.categoryId}
+                            </td>
+                            <td className="p-2.5 text-right font-semibold">
+                              {formatMoney(r.amount, state.currency)}
+                            </td>
+                            <td className="p-2.5">
+                              {r.isDuplicate ? (
+                                <span className="text-amber-400">
+                                  Duplicate (Skipped)
+                                </span>
+                              ) : r.matchedByRule ? (
+                                <span className="text-emerald-400">
+                                  Rule Matched
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">New</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Transactions Ledger */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    Transactions &amp; Card Activity Ledger
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Re-categorizing any merchant automatically saves a local
+                    rule ({state.merchantRules.length} active rules cached).
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Filter by Card"
+                    value={txFilterCard}
+                    onChange={(e) => setTxFilterCard(e.target.value)}
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200"
+                  >
+                    <option value="all">All Cards &amp; Accounts</option>
+                    {state.creditCards.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Filter by Transaction Type"
+                    value={txFilterType}
+                    onChange={(e) => setTxFilterType(e.target.value)}
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200"
+                  >
+                    <option value="all">All Types</option>
+                    <option value="expense">Purchases / Expenses</option>
+                    <option value="interest_charge">
+                      Card Interest Charges
+                    </option>
+                    <option value="debt_payment">Card Debt Payments</option>
+                    <option value="income">Income</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-slate-800">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-950 text-slate-400">
+                    <tr>
+                      <th className="p-3">Date</th>
+                      <th className="p-3">Merchant</th>
+                      <th className="p-3">Card / Account</th>
+                      <th className="p-3">Type</th>
+                      <th className="p-3">Category (Auto-Rule)</th>
+                      <th className="p-3 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {filteredTransactions.map((tx) => {
+                      const cardName = state.creditCards.find(
+                        (c) => c.id === tx.creditCardId
+                      )?.name;
+                      return (
+                        <tr key={tx.id} className="hover:bg-slate-950/40">
+                          <td className="p-3 text-slate-400 whitespace-nowrap">
+                            {tx.date}
+                          </td>
+                          <td className="p-3 font-medium text-white">
+                            {tx.cleanMerchant}
+                            {tx.isRecurring && (
+                              <span className="ml-2 rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] text-purple-300">
+                                Recurring
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3 text-slate-300">
+                            {cardName || "Checking / Debit"}
+                          </td>
+                          <td className="p-3">
+                            <span
+                              className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                                tx.txType === "interest_charge"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : tx.txType === "debt_payment"
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : tx.txType === "income"
+                                      ? "bg-sky-500/20 text-sky-300"
+                                      : "bg-slate-800 text-slate-300"
+                              }`}
+                            >
+                              {tx.txType.replace("_", " ")}
+                            </span>
+                          </td>
+                          <td className="p-3">
+                            <select
+                              aria-label={`Category for ${tx.cleanMerchant}`}
+                              value={tx.categoryId}
+                              onChange={(e) => {
+                                const newCatId = e.target.value;
+                                setState((prev) => ({
+                                  ...prev,
+                                  transactions: prev.transactions.map((item) =>
+                                    item.id === tx.id
+                                      ? { ...item, categoryId: newCatId }
+                                      : item
+                                  ),
+                                  merchantRules: [
+                                    {
+                                      id: `rule-${Date.now()}`,
+                                      matchPattern:
+                                        tx.cleanMerchant.toUpperCase(),
+                                      cleanMerchant: tx.cleanMerchant,
+                                      categoryId: newCatId,
+                                      isRecurring: tx.isRecurring,
+                                    },
+                                    ...prev.merchantRules.filter(
+                                      (r) =>
+                                        r.matchPattern.toUpperCase() !==
+                                        tx.cleanMerchant.toUpperCase()
+                                    ),
+                                  ],
+                                }));
+                              }}
+                              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+                            >
+                              {state.categories.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td
+                            className={`p-3 text-right font-bold whitespace-nowrap ${
+                              tx.txType === "income" ||
+                              tx.txType === "debt_payment"
+                                ? "text-emerald-400"
+                                : tx.txType === "interest_charge"
+                                  ? "text-amber-400"
+                                  : "text-slate-100"
+                            }`}
+                          >
+                            {formatMoney(tx.amount, state.currency)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+      </main>
+
+      {/* Mobile Bottom Navigation Bar */}
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-800 bg-[#090d16]/95 backdrop-blur-md grid grid-cols-3 p-2 gap-1">
+        <button
+          type="button"
+          onClick={() => setActiveTab("debt")}
+          className={`py-2 rounded-xl text-xs font-semibold ${
+            activeTab === "debt"
+              ? "bg-emerald-500 text-slate-950"
+              : "text-slate-400"
+          }`}
+        >
+          Debt &amp; Savings
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("insights")}
+          className={`py-2 rounded-xl text-xs font-semibold ${
+            activeTab === "insights"
+              ? "bg-emerald-500 text-slate-950"
+              : "text-slate-400"
+          }`}
+        >
+          Spending &amp; AI
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("transactions")}
+          className={`py-2 rounded-xl text-xs font-semibold ${
+            activeTab === "transactions"
+              ? "bg-emerald-500 text-slate-950"
+              : "text-slate-400"
+          }`}
+        >
+          Import &amp; Ledger
+        </button>
+      </nav>
+
+      {/* Native HTML <dialog> for 3-Second Quick-Add Transaction */}
+      <dialog
+        ref={quickAddDialogRef}
+        className="m-auto w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-slate-100 shadow-2xl"
+      >
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-base font-bold text-white">
+            Quick Add Transaction
+          </h3>
+          <button
+            type="button"
+            onClick={() => quickAddDialogRef.current?.close()}
+            className="text-slate-400 hover:text-white text-sm cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={handleQuickAddSubmit} className="space-y-4 text-xs">
+          <div className="grid grid-cols-2 gap-2">
+            {(
+              [
+                { id: "expense", label: "Purchase / Expense" },
+                { id: "debt_payment", label: "Card Payoff Payment" },
+                { id: "interest_charge", label: "Card Interest Charge" },
+                { id: "income", label: "Income / Paycheck" },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setQaType(t.id)}
+                className={`py-2 px-2.5 rounded-xl border font-semibold cursor-pointer ${
+                  qaType === t.id
+                    ? "border-emerald-500 bg-emerald-500/20 text-emerald-300"
+                    : "border-slate-800 bg-slate-950 text-slate-400"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">Amount</label>
+              <input
+                type="number"
+                step="0.01"
+                required
+                placeholder="0.00"
+                value={qaAmount}
+                onChange={(e) => setQaAmount(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base font-bold text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Date</label>
+              <input
+                type="date"
+                required
+                value={qaDate}
+                onChange={(e) => setQaDate(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">
+              Merchant / Description
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="e.g., Trader Joe's, Uber Eats, Card A Payment"
+              value={qaMerchant}
+              onChange={(e) => setQaMerchant(e.target.value)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Credit Card / Account
+              </label>
+              <select
+                value={qaCardId}
+                onChange={(e) => setQaCardId(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              >
+                <option value="">Checking / Debit</option>
+                {state.creditCards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {qaType === "expense" && (
+              <div>
+                <label className="block text-slate-400 mb-1">Category</label>
+                <select
+                  value={qaCategoryId}
+                  onChange={(e) => setQaCategoryId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+                >
+                  {state.categories
+                    .filter(
+                      (c) =>
+                        c.bucket === "essential_fixed" ||
+                        c.bucket === "flexible_spend"
+                    )
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {qaType === "expense" && (
+            <div className="flex items-center justify-between pt-1">
+              <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={qaRecurring}
+                  onChange={(e) => setQaRecurring(e.target.checked)}
+                />
+                Recurring Subscription / Bill
+              </label>
+              <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={qaSaveRule}
+                  onChange={(e) => setQaSaveRule(e.target.checked)}
+                />
+                Remember Merchant Rule
+              </label>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3 transition cursor-pointer"
+          >
+            Save Transaction
+          </button>
+        </form>
+      </dialog>
+
+      {/* Native HTML <dialog> for Adding a Credit Card */}
+      <dialog
+        ref={cardDialogRef}
+        className="m-auto w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-slate-100 shadow-2xl"
+      >
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-base font-bold text-white">
+            Add Credit Card to Payoff Plan
+          </h3>
+          <button
+            type="button"
+            onClick={() => cardDialogRef.current?.close()}
+            className="text-slate-400 hover:text-white text-sm cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={handleAddCardSubmit} className="space-y-4 text-xs">
+          <div>
+            <label className="block text-slate-400 mb-1">
+              Card Nickname (Never enter card numbers)
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="e.g., Chase Sapphire, Nubank, Amex"
+              value={newCardName}
+              onChange={(e) => setNewCardName(e.target.value)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Current Balance
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                required
+                placeholder="2500"
+                value={newCardBalance}
+                onChange={(e) => setNewCardBalance(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Interest Rate (APR %)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                required
+                placeholder="24.99"
+                value={newCardApr}
+                onChange={(e) => setNewCardApr(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Minimum Monthly Payment
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                required
+                placeholder="75"
+                value={newCardMin}
+                onChange={(e) => setNewCardMin(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Credit Limit (Optional)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                placeholder="5000"
+                value={newCardLimit}
+                onChange={(e) => setNewCardLimit(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-white"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3 transition cursor-pointer"
+          >
+            Add Card to Simulator
+          </button>
+        </form>
+      </dialog>
+    </div>
+  );
+}
+
+/**
+ * Lightweight, zero-dependency SVG chart showing the debt payoff curve and starter buffer.
+ */
+function PayoffSvgChart({
+  timeline,
+  currency,
+}: {
+  timeline: Array<{
+    monthIndex: number;
+    label: string;
+    totalRemainingDebt: number;
+    starterBufferBalance: number;
+  }>;
+  currency: CurrencyCode;
+}) {
+  if (timeline.length <= 1) {
+    return (
+      <div className="h-44 flex items-center justify-center text-xs text-emerald-400">
+        All credit cards are paid off!
+      </div>
+    );
+  }
+
+  const width = 560;
+  const height = 170;
+  const padX = 16;
+  const padY = 16;
+
+  const maxVal = Math.max(
+    100,
+    ...timeline.map((p) =>
+      Math.max(p.totalRemainingDebt, p.starterBufferBalance)
+    )
+  );
+
+  const toX = (idx: number) =>
+    padX + (idx / (timeline.length - 1)) * (width - padX * 2);
+  const toY = (val: number) =>
+    height - padY - (val / maxVal) * (height - padY * 2);
+
+  const debtPoints = timeline
+    .map((p, i) => `${toX(i).toFixed(1)},${toY(p.totalRemainingDebt).toFixed(1)}`)
+    .join(" ");
+
+  const bufferPoints = timeline
+    .map(
+      (p, i) =>
+        `${toX(i).toFixed(1)},${toY(p.starterBufferBalance).toFixed(1)}`
+    )
+    .join(" ");
+
+  const first = timeline[0];
+  const last = timeline[timeline.length - 1];
+
+  return (
+    <div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-44 overflow-visible"
+        role="img"
+        aria-label="Debt payoff trajectory chart"
+      >
+        <line
+          x1={padX}
+          y1={height - padY}
+          x2={width - padX}
+          y2={height - padY}
+          stroke="#1e293b"
+          strokeWidth="1"
+        />
+        <polyline
+          fill="none"
+          stroke="#10b981"
+          strokeWidth="2.5"
+          strokeDasharray="4 3"
+          points={bufferPoints}
+        />
+        <polyline
+          fill="none"
+          stroke="#fb7185"
+          strokeWidth="3"
+          points={debtPoints}
+        />
+      </svg>
+      <div className="flex justify-between text-[11px] text-slate-400 mt-1">
+        <span>
+          Now ({first.label}):{" "}
+          <strong className="text-rose-300">
+            {formatMoney(first.totalRemainingDebt, currency)}
+          </strong>
+        </span>
+        <span>
+          Debt-Free ({last.label}):{" "}
+          <strong className="text-emerald-300">$0</strong>
+        </span>
+      </div>
+    </div>
+  );
+}

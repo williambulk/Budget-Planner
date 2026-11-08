@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AiCoachReport,
+  AutomatedBankBill,
   CreditCardDebt,
   CurrencyCode,
   INITIAL_PLANNER_STATE,
@@ -66,6 +67,12 @@ export default function BudgetPlannerApp() {
   const [newIncomeAmount, setNewIncomeAmount] = useState("");
   const [newIncomeFreq, setNewIncomeFreq] =
     useState<IncomeFrequency>("bi_weekly_2x");
+
+  // Add Automated Bank Bill Modal (<dialog>) state
+  const bankBillDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [newBillName, setNewBillName] = useState("");
+  const [newBillAmount, setNewBillAmount] = useState("");
+  const [newBillCategoryId, setNewBillCategoryId] = useState("cat-housing");
 
   // Statement / Screenshot Import state
   const [importTargetCardId, setImportTargetCardId] = useState<string>(
@@ -180,6 +187,27 @@ export default function BudgetPlannerApp() {
       selectedMonth === "all"
         ? state.transactions
         : state.transactions.filter((tx) => tx.date.startsWith(selectedMonth));
+
+    // Include set-once Automated Bank Bills automatically every month (so bank statements are never needed)
+    for (const bill of state.automatedBankBills || []) {
+      if (bill.monthlyAmount <= 0) continue;
+      totalExpenses += bill.monthlyAmount;
+      spendByCategory.set(
+        bill.categoryId,
+        (spendByCategory.get(bill.categoryId) || 0) + bill.monthlyAmount
+      );
+      const cat = categoryMap.get(bill.categoryId);
+      if (cat?.bucket === "flexible_spend") {
+        flexibleSpend += bill.monthlyAmount;
+      } else {
+        fixedEssentials += bill.monthlyAmount;
+      }
+      spendByMerchant.set(bill.name, {
+        total: bill.monthlyAmount,
+        count: 1,
+        isRecurring: true,
+      });
+    }
 
     for (const tx of monthTransactions) {
       if (tx.txType === "income") {
@@ -515,6 +543,39 @@ export default function BudgetPlannerApp() {
     });
   }
 
+  function handleAddBankBillSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const amount = parseFloat(newBillAmount);
+    if (!newBillName.trim() || !Number.isFinite(amount) || amount <= 0) {
+      return;
+    }
+
+    const bill: AutomatedBankBill = {
+      id: `bill-${Date.now()}`,
+      name: newBillName.trim(),
+      monthlyAmount: Math.max(0, amount),
+      categoryId: newBillCategoryId,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      automatedBankBills: [...(prev.automatedBankBills || []), bill],
+    }));
+
+    setNewBillName("");
+    setNewBillAmount("");
+    bankBillDialogRef.current?.close();
+  }
+
+  function handleRemoveBankBill(id: string) {
+    setState((prev) => ({
+      ...prev,
+      automatedBankBills: (prev.automatedBankBills || []).filter(
+        (b) => b.id !== id
+      ),
+    }));
+  }
+
   // File upload handler (CSV / OFX locally, or Screenshot / PDF via Gemini Multimodal)
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -821,6 +882,7 @@ export default function BudgetPlannerApp() {
       ...prev,
       monthlyTakeHomeIncome: 0,
       incomeSources: [],
+      automatedBankBills: [],
       extraMonthlyDebtBudget: 0,
       creditCards: [],
       savingsGoals: prev.savingsGoals.map((g) => ({
@@ -1187,7 +1249,15 @@ export default function BudgetPlannerApp() {
                 onClick={() => incomeDialogRef.current?.showModal()}
                 className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 cursor-pointer"
               >
-                + Add Paycheck / Income Stream
+                + Add Paycheck / Income
+              </button>
+              <button
+                type="button"
+                onClick={() => bankBillDialogRef.current?.showModal()}
+                className="rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-3 py-1.5 text-xs font-semibold text-sky-300 cursor-pointer"
+                title="Add automated bank account bills (Rent, Hydro, Insurance) once so you never need to upload bank statements"
+              >
+                + Add Auto-Pay Bank Bill
               </button>
               {analytics.availableSurplus > 0 && (
                 <button
@@ -1249,6 +1319,34 @@ export default function BudgetPlannerApp() {
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* Set-Once Automated Bank Bills (Auto-Applied Every Month) */}
+          {state.automatedBankBills && state.automatedBankBills.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="text-[11px] font-medium text-sky-300">
+                Auto-Pay Bank Bills (Included Monthly):
+              </span>
+              {state.automatedBankBills.map((bill) => (
+                <div
+                  key={bill.id}
+                  className="inline-flex items-center gap-2 rounded-xl border border-sky-500/30 bg-slate-950 px-3 py-1.5 text-xs"
+                >
+                  <span className="font-semibold text-white">{bill.name}:</span>
+                  <span className="text-sky-400 font-bold">
+                    -{formatMoney(bill.monthlyAmount, state.currency)}/mo
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveBankBill(bill.id)}
+                    className="text-slate-500 hover:text-rose-400 ml-1 cursor-pointer"
+                    title="Remove automated bank bill"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
             </div>
           )}
 
@@ -2727,6 +2825,92 @@ export default function BudgetPlannerApp() {
             className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3 transition cursor-pointer"
           >
             Add Income to Monthly Plan
+          </button>
+        </form>
+      </dialog>
+
+      {/* Native HTML <dialog> for Set-Once Automated Bank Bills */}
+      <dialog
+        ref={bankBillDialogRef}
+        className="m-auto w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-slate-100 shadow-2xl"
+      >
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h3 className="text-base font-bold text-white">
+              Add Automated Bank Bill (Set Once)
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Automatically included every month so you never need to upload
+              your checking account statement.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => bankBillDialogRef.current?.close()}
+            className="text-slate-400 hover:text-white text-sm cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={handleAddBankBillSubmit} className="space-y-4 text-xs">
+          <div>
+            <label className="block text-slate-400 mb-1">
+              Bill / Pre-Authorized Debit Name
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="e.g., Rent / Mortgage, Hydro, Car Insurance"
+              value={newBillName}
+              onChange={(e) => setNewBillName(e.target.value)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Monthly Amount ($)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                required
+                placeholder="1450"
+                value={newBillAmount}
+                onChange={(e) => setNewBillAmount(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white font-bold"
+              />
+            </div>
+
+            <div>
+              <label className="block text-slate-400 mb-1">Category</label>
+              <select
+                value={newBillCategoryId}
+                onChange={(e) => setNewBillCategoryId(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
+              >
+                {state.categories
+                  .filter(
+                    (c) =>
+                      c.bucket === "essential_fixed" ||
+                      c.bucket === "flexible_spend"
+                  )
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold py-3 transition cursor-pointer"
+          >
+            Save Automated Monthly Bank Bill
           </button>
         </form>
       </dialog>

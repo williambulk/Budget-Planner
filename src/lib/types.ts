@@ -67,6 +67,13 @@ export interface SavingsGoal {
   isStarterBuffer: boolean; // Paid first in Hybrid strategy so emergencies don't create new card debt
 }
 
+export interface AutomatedBankBill {
+  id: string;
+  name: string; // e.g., "Rent / Mortgage", "Hydro / Utilities", "Auto Insurance"
+  monthlyAmount: number;
+  categoryId: string;
+}
+
 export interface Category {
   id: string;
   name: string;
@@ -119,6 +126,7 @@ export interface PlannerState {
   currency: CurrencyCode;
   monthlyTakeHomeIncome: number;
   incomeSources?: IncomeSource[];
+  automatedBankBills?: AutomatedBankBill[];
   strategy: PayoffStrategy;
   extraMonthlyDebtBudget: number;
   creditCards: CreditCardDebt[];
@@ -371,6 +379,20 @@ export const INITIAL_PLANNER_STATE: PlannerState = {
   monthlyTakeHomeIncome: 5000,
   strategy: "hybrid",
   extraMonthlyDebtBudget: 500,
+  automatedBankBills: [
+    {
+      id: "bill-rent",
+      name: "Rent / Mortgage (Auto-Pay)",
+      monthlyAmount: 1450,
+      categoryId: "cat-housing",
+    },
+    {
+      id: "bill-hydro",
+      name: "Hydro & Home Utilities",
+      monthlyAmount: 110,
+      categoryId: "cat-housing",
+    },
+  ],
   creditCards: [
     {
       id: "card-high-apr",
@@ -421,30 +443,6 @@ export const INITIAL_PLANNER_STATE: PlannerState = {
   categories: DEFAULT_CATEGORIES,
   merchantRules: DEFAULT_MERCHANT_RULES,
   transactions: [
-    {
-      id: "tx-demo-1",
-      date: "2026-11-01",
-      amount: 2500,
-      txType: "income",
-      cleanMerchant: "Payroll Direct Deposit",
-      rawDescription: "PAYROLL DIRECT DEP",
-      categoryId: "cat-income",
-      dedupHash: "demo-1",
-      isRecurring: true,
-      source: "csv",
-    },
-    {
-      id: "tx-demo-2",
-      date: "2026-11-01",
-      amount: 1500,
-      txType: "expense",
-      cleanMerchant: "Rent & Hydro",
-      rawDescription: "INTERAC E-TRANSFER RENT",
-      categoryId: "cat-housing",
-      dedupHash: "demo-2",
-      isRecurring: true,
-      source: "csv",
-    },
     {
       id: "tx-demo-3",
       date: "2026-11-02",

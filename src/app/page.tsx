@@ -704,7 +704,7 @@ export default function BudgetPlannerApp() {
     setImportStatusMsg(null);
 
     const existingHashes = new Set(state.transactions.map((t) => t.dedupHash));
-    const isCardStatement = Boolean(importTargetCardId);
+    const isCardStatement = true;
 
     try {
       const lowerName = file.name.toLowerCase();
@@ -789,16 +789,24 @@ export default function BudgetPlannerApp() {
           const sanitized = sanitizeMerchantText(item.clean_merchant || "");
           const normDate = normalizeDate(String(item.date || ""));
           const amt = Math.abs(Number(item.amount) || 0);
+          const txType: TransactionType =
+            item.tx_type === "income" ||
+            item.tx_type === "debt_payment" ||
+            item.tx_type === "interest_charge" ||
+            item.tx_type === "expense"
+              ? item.tx_type
+              : "expense";
           const localMatch = matchMerchantLocally(
             sanitized,
+            txType,
             state.merchantRules
           );
-          const resolvedCategoryId = localMatch
+          const resolvedCategoryId = localMatch.matchedByRule
             ? localMatch.categoryId
             : validCatIds.has(item.category_id)
             ? item.category_id
             : "cat-shopping";
-          const resolvedMerchant = localMatch
+          const resolvedMerchant = localMatch.matchedByRule
             ? localMatch.cleanMerchant
             : sanitized;
           const dedupHash = computeDedupHash(
@@ -807,12 +815,6 @@ export default function BudgetPlannerApp() {
             resolvedMerchant,
             idx
           );
-          const txType: TransactionType =
-            item.tx_type === "income" ||
-            item.tx_type === "debt_payment" ||
-            item.tx_type === "expense"
-              ? item.tx_type
-              : "expense";
 
           return {
             date: normDate,
@@ -821,7 +823,7 @@ export default function BudgetPlannerApp() {
             rawDescription: sanitized,
             cleanMerchant: resolvedMerchant,
             categoryId: resolvedCategoryId,
-            isRecurring: localMatch
+            isRecurring: localMatch.matchedByRule
               ? localMatch.isRecurring
               : Boolean(item.is_recurring),
             matchedByRule: true,
@@ -2365,7 +2367,41 @@ export default function BudgetPlannerApp() {
                             <td className="p-2.5 font-medium text-white">
                               {r.cleanMerchant}
                             </td>
-                            <td className="p-2.5 text-slate-300">{r.txType}</td>
+                            <td className="p-2.5 text-slate-300">
+                              <select
+                                aria-label={`Type for ${r.cleanMerchant}`}
+                                value={r.txType}
+                                onChange={(e) => {
+                                  const newType = e.target
+                                    .value as TransactionType;
+                                  setStagedRows((prev) =>
+                                    prev.map((item, idx) =>
+                                      idx === i
+                                        ? {
+                                            ...item,
+                                            txType: newType,
+                                            categoryId:
+                                              newType === "debt_payment" ||
+                                              newType === "interest_charge"
+                                                ? "cat-debt-payment"
+                                                : item.categoryId,
+                                          }
+                                        : item
+                                    )
+                                  );
+                                }}
+                                className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-200"
+                              >
+                                <option value="expense">Expense</option>
+                                <option value="debt_payment">
+                                  Card Payment (Excluded from Spend)
+                                </option>
+                                <option value="interest_charge">
+                                  Card Interest Charge
+                                </option>
+                                <option value="income">Income</option>
+                              </select>
+                            </td>
                             <td className="p-2.5">
                               {state.categories.find(
                                 (c) => c.id === r.categoryId
@@ -2375,17 +2411,37 @@ export default function BudgetPlannerApp() {
                               {formatMoney(r.amount, state.currency)}
                             </td>
                             <td className="p-2.5">
-                              {r.isDuplicate ? (
-                                <span className="text-amber-400">
-                                  Duplicate (Skipped)
-                                </span>
-                              ) : r.matchedByRule ? (
-                                <span className="text-emerald-400">
-                                  Rule Matched
-                                </span>
-                              ) : (
-                                <span className="text-slate-400">New</span>
-                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setStagedRows((prev) =>
+                                    prev.map((item, idx) =>
+                                      idx === i
+                                        ? {
+                                            ...item,
+                                            isDuplicate: !item.isDuplicate,
+                                          }
+                                        : item
+                                    )
+                                  )
+                                }
+                                className="cursor-pointer underline decoration-dotted underline-offset-2"
+                                title="Click to toggle whether to skip or include this row"
+                              >
+                                {r.isDuplicate ? (
+                                  <span className="text-amber-400">
+                                    Skipped (Click to Include)
+                                  </span>
+                                ) : r.matchedByRule ? (
+                                  <span className="text-emerald-400">
+                                    Included (Click to Skip)
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-300">
+                                    Included (Click to Skip)
+                                  </span>
+                                )}
+                              </button>
                             </td>
                           </tr>
                         ))}

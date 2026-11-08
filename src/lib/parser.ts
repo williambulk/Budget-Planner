@@ -126,13 +126,24 @@ export function classifyTransactionType(
   if (
     upper.includes("AUTOMATIC PAYMENT") ||
     upper.includes("ONLINE PAYMENT") ||
+    upper.includes("ONLINE BANKING PAYMENT") ||
     upper.includes("PAYMENT THANK YOU") ||
     upper.includes("PAYMENT - THANK YOU") ||
+    upper.includes("PAYMENT, THANK YOU") ||
     upper.includes("PAIEMENT - MERCI") ||
     upper.includes("PAIEMENT RECU") ||
     upper.includes("PAYMENT RECEIVED") ||
+    upper.includes("PREAUTHORIZED DEBIT") ||
+    upper.includes("MOBILE PYMT") ||
+    upper.includes("CRCARDPMT") ||
     upper.includes("AUTOPAY") ||
-    upper.includes("CARD PAYMENT")
+    upper.includes("CARD PAYMENT") ||
+    upper.includes("PAYMENT FROM") ||
+    (isCreditCardStatement &&
+      (upper.includes("PAYMENT") ||
+        upper.includes("PAIEMENT") ||
+        upper.includes("PYMT") ||
+        signedAmount > 0))
   ) {
     return "debt_payment";
   }
@@ -142,8 +153,7 @@ export function classifyTransactionType(
     (upper.includes("PAYROLL") ||
       upper.includes("DIRECT DEP") ||
       upper.includes("SALARY") ||
-      upper.includes("CANADA RIT") ||
-      signedAmount > 0)
+      upper.includes("CANADA RIT"))
   ) {
     return "income";
   }

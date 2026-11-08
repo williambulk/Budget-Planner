@@ -74,6 +74,10 @@ export default function BudgetPlannerApp() {
   const [newBillAmount, setNewBillAmount] = useState("");
   const [newBillCategoryId, setNewBillCategoryId] = useState("cat-housing");
 
+  // Settings Modal (<dialog>) & two-step reset confirmation state
+  const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
+
   // Statement / Screenshot Import state
   const [importTargetCardId, setImportTargetCardId] = useState<string>(
     INITIAL_PLANNER_STATE.creditCards[0]?.id || ""
@@ -882,13 +886,6 @@ export default function BudgetPlannerApp() {
   }
 
   function handleClearDemoData() {
-    if (
-      !window.confirm(
-        "Clear all sample credit cards and transactions so you can start fresh with your own data?"
-      )
-    ) {
-      return;
-    }
     setState((prev) => ({
       ...prev,
       monthlyTakeHomeIncome: 0,
@@ -903,6 +900,8 @@ export default function BudgetPlannerApp() {
       transactions: [],
       latestAiReport: undefined,
     }));
+    setConfirmingReset(false);
+    settingsDialogRef.current?.close();
   }
 
   function handleCarryOverRecurringToMonth() {
@@ -1024,7 +1023,7 @@ export default function BudgetPlannerApp() {
             </button>
           </nav>
 
-          {/* Controls: Month Picker, Currency, Sync Status, Quick Add, Lock */}
+          {/* Controls: Month Picker, Sync Status, Quick Add, Settings */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs">
               <input
@@ -1058,24 +1057,6 @@ export default function BudgetPlannerApp() {
               </button>
             </div>
 
-            <select
-              aria-label="Currency"
-              value={state.currency}
-              onChange={(e) =>
-                setState((prev) => ({
-                  ...prev,
-                  currency: e.target.value as CurrencyCode,
-                }))
-              }
-              className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-base sm:text-xs text-slate-200"
-            >
-              <option value="CAD">CAD ($)</option>
-              <option value="USD">USD ($)</option>
-              <option value="BRL">BRL (R$)</option>
-              <option value="EUR">EUR (€)</option>
-              <option value="GBP">GBP (£)</option>
-            </select>
-
             <span
               className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-400"
               title="Data is saved locally immediately and synced to Supabase when configured"
@@ -1101,20 +1082,15 @@ export default function BudgetPlannerApp() {
 
             <button
               type="button"
-              onClick={handleClearDemoData}
-              className="rounded-lg border border-rose-500/30 hover:border-rose-500/60 bg-rose-950/20 px-2.5 py-1.5 text-xs text-rose-300 hover:text-rose-200 cursor-pointer"
-              title="Clear sample cards and transactions to start fresh"
+              onClick={() => {
+                setConfirmingReset(false);
+                settingsDialogRef.current?.showModal();
+              }}
+              className="rounded-lg border border-slate-800 hover:border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white cursor-pointer flex items-center gap-1"
+              title="Settings, Currency, Session & Reset"
             >
-              Start Fresh
-            </button>
-
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="rounded-lg border border-slate-800 hover:border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-              title="Lock Session"
-            >
-              Lock
+              <span aria-hidden="true">⚙</span>
+              <span className="hidden sm:inline">Settings</span>
             </button>
           </div>
         </div>
@@ -2924,6 +2900,138 @@ export default function BudgetPlannerApp() {
             Save Automated Monthly Bank Bill
           </button>
         </form>
+      </dialog>
+
+      {/* Native HTML <dialog> for Settings, Currency, Session Lock & Danger Zone */}
+      <dialog
+        ref={settingsDialogRef}
+        className="m-auto w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-slate-100 shadow-2xl"
+      >
+        <div className="flex items-center justify-between mb-5">
+          <div>
+            <h3 className="text-base font-bold text-white">
+              Settings &amp; Preferences
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Currency, cloud sync status, session lock &amp; data management
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setConfirmingReset(false);
+              settingsDialogRef.current?.close();
+            }}
+            className="text-slate-400 hover:text-white text-sm cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="space-y-5 text-xs">
+          {/* Currency Preference */}
+          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+            <div>
+              <span className="font-semibold text-white block">
+                Display Currency
+              </span>
+              <span className="text-[11px] text-slate-400">
+                Formats all balances and monthly targets
+              </span>
+            </div>
+            <select
+              aria-label="Currency"
+              value={state.currency}
+              onChange={(e) =>
+                setState((prev) => ({
+                  ...prev,
+                  currency: e.target.value as CurrencyCode,
+                }))
+              }
+              className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base sm:text-xs font-semibold text-white"
+            >
+              <option value="CAD">CAD ($)</option>
+              <option value="USD">USD ($)</option>
+              <option value="BRL">BRL (R$)</option>
+              <option value="EUR">EUR (€)</option>
+              <option value="GBP">GBP (£)</option>
+            </select>
+          </div>
+
+          {/* Sync Status & Session Lock */}
+          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+            <div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    syncStatus === "synced" ? "bg-emerald-400" : "bg-sky-400"
+                  }`}
+                />
+                <span className="font-semibold text-white">
+                  {syncStatus === "synced"
+                    ? "Supabase Cloud Synced"
+                    : "Local Browser Vault"}
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-400 block mt-0.5">
+                Protected by Edge HMAC-SHA256 Session
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-xl border border-slate-700 hover:border-slate-600 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:text-white cursor-pointer"
+            >
+              Lock Session
+            </button>
+          </div>
+
+          {/* Collapsible Danger Zone so Reset is never clicked accidentally */}
+          <details className="rounded-xl border border-rose-500/25 bg-rose-950/10 p-3.5">
+            <summary className="cursor-pointer font-semibold text-rose-300 select-none">
+              Danger Zone (Reset / Start Fresh)
+            </summary>
+            <div className="mt-3 pt-3 border-t border-rose-500/20 space-y-3">
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                Want to clear all sample or existing credit cards, automated
+                bills, and transactions to start with a blank slate?
+              </p>
+
+              {!confirmingReset ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingReset(true)}
+                  className="w-full rounded-xl border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 py-2.5 text-xs font-semibold text-rose-200 cursor-pointer"
+                >
+                  Start Fresh (Clear All Data)...
+                </button>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-[11px] font-semibold text-rose-300">
+                    Are you sure? This will wipe all cards and transactions:
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingReset(false)}
+                      className="rounded-xl border border-slate-700 bg-slate-900 py-2 text-xs font-semibold text-slate-300 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearDemoData}
+                      className="rounded-xl bg-rose-500 hover:bg-rose-400 py-2 text-xs font-bold text-slate-950 cursor-pointer"
+                    >
+                      Yes, Wipe &amp; Start Fresh
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </details>
+        </div>
       </dialog>
     </div>
   );

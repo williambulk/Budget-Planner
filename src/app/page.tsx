@@ -614,6 +614,9 @@ export default function BudgetPlannerApp() {
         file.type.startsWith("image/") ||
         file.type === "application/pdf"
       ) {
+        setImportStatusMsg(
+          `Extracting transactions from ${file.name} via Gemini 3.8 Flash (usually takes 5–12 seconds)...`
+        );
         // Convert image screenshot or PDF statement to base64 and extract via Gemini 3.8 Flash
         const arrayBuffer = await file.arrayBuffer();
         const bytes = new Uint8Array(arrayBuffer);

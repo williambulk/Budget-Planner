@@ -3,6 +3,9 @@ import { GoogleGenAI } from "@google/genai";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
 import { sanitizeMerchantText } from "@/lib/privacy";
 
+// Allow up to 60s on Vercel for multi-page PDF statement extraction
+export const maxDuration = 60;
+
 export async function POST(req: NextRequest) {
   // Defense-in-depth session check inside API route
   const sessionCookie = req.cookies.get(SESSION_COOKIE_NAME)?.value;
@@ -91,6 +94,9 @@ export async function POST(req: NextRequest) {
       const interaction = await ai.interactions.create({
         model: "gemini-3.5-flash-lite",
         store: false,
+        generation_config: {
+          thinking_level: "minimal",
+        },
         input: `You are a financial transaction categorizer. Map each anonymized merchant string to the best matching category_id from this list: [${categoryListText}].
 Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
         response_format: {
@@ -190,6 +196,9 @@ Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
       const interaction = await ai.interactions.create({
         model: "gemini-3.8-flash",
         store: false,
+        generation_config: {
+          thinking_level: "low",
+        },
         input: [
           mediaPart,
           {
@@ -278,6 +287,9 @@ Assign the closest category_id from: [${categoryListText}].`,
       const interaction = await ai.interactions.create({
         model: "gemini-3.8-flash",
         store: false,
+        generation_config: {
+          thinking_level: "low",
+        },
         input: `You are an empathetic, sharp Personal Debt Payoff & Savings Coach.
 The user's main goal is to pay off debt split across multiple credit cards and build savings.
 Analyze this anonymized monthly financial summary (category totals, recurring charges, top merchants, and credit card APRs/balances) and return 3 concrete "Money Leak" opportunities showing how redirecting that cash shaves months and interest off their credit card debt:

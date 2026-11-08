@@ -211,6 +211,23 @@ export default function BudgetPlannerApp() {
   );
   const [txFilterCard, setTxFilterCard] = useState<string>("all");
   const [txFilterType, setTxFilterType] = useState<string>("all");
+  const [bulkAssignCardId, setBulkAssignCardId] = useState<string>("");
+
+  // Ensure importTargetCardId and bulkAssignCardId always point to an existing card
+  // (fixes stale "card-1" ID after clicking "Start Fresh" and adding your own cards)
+  useEffect(() => {
+    const validIds = new Set(state.creditCards.map((c) => c.id));
+    if (importTargetCardId && !validIds.has(importTargetCardId)) {
+      setImportTargetCardId(state.creditCards[0]?.id || "");
+    } else if (!importTargetCardId && state.creditCards.length > 0) {
+      setImportTargetCardId(state.creditCards[0].id);
+    }
+    if (bulkAssignCardId && !validIds.has(bulkAssignCardId)) {
+      setBulkAssignCardId(state.creditCards[0]?.id || "");
+    } else if (!bulkAssignCardId && state.creditCards.length > 0) {
+      setBulkAssignCardId(state.creditCards[0].id);
+    }
+  }, [state.creditCards, importTargetCardId, bulkAssignCardId]);
 
   // 1. Load initial state from localStorage, then check cloud sync
   useEffect(() => {
@@ -596,6 +613,8 @@ export default function BudgetPlannerApp() {
       ...prev,
       creditCards: [...prev.creditCards, card],
     }));
+    setImportTargetCardId(card.id);
+    setBulkAssignCardId(card.id);
 
     setNewCardName("");
     setNewCardBalance("");
@@ -708,6 +727,19 @@ export default function BudgetPlannerApp() {
 
     try {
       const lowerName = file.name.toLowerCase();
+
+      // Auto-detect target Credit Card if filename matches any word in a card's name (e.g. "cibc", "costco", "capital")
+      const matchedCard = state.creditCards.find((card) => {
+        const words = card.name
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((w) => w.length >= 3);
+        return words.some((w) => lowerName.includes(w));
+      });
+      if (matchedCard) {
+        setImportTargetCardId(matchedCard.id);
+      }
+
       const isCsvOrOfx =
         lowerName.endsWith(".csv") ||
         lowerName.endsWith(".ofx") ||
@@ -1104,11 +1136,16 @@ export default function BudgetPlannerApp() {
   }
 
   const filteredTransactions = useMemo(() => {
+    const validCardIds = new Set(state.creditCards.map((c) => c.id));
     return state.transactions.filter((t) => {
       if (selectedMonth !== "all" && !t.date.startsWith(selectedMonth)) {
         return false;
       }
-      if (txFilterCard !== "all" && t.creditCardId !== txFilterCard) {
+      if (txFilterCard === "unassigned") {
+        if (t.creditCardId && validCardIds.has(t.creditCardId)) {
+          return false;
+        }
+      } else if (txFilterCard !== "all" && t.creditCardId !== txFilterCard) {
         return false;
       }
       if (txFilterType !== "all" && t.txType !== txFilterType) {
@@ -1116,7 +1153,13 @@ export default function BudgetPlannerApp() {
       }
       return true;
     });
-  }, [state.transactions, selectedMonth, txFilterCard, txFilterType]);
+  }, [
+    state.transactions,
+    state.creditCards,
+    selectedMonth,
+    txFilterCard,
+    txFilterType,
+  ]);
 
   return (
     <div className="min-h-screen pb-24 md:pb-12 overflow-x-hidden">
@@ -2269,26 +2312,34 @@ export default function BudgetPlannerApp() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <label
                     htmlFor="target-card-select"
-                    className="text-xs text-slate-400"
+                    className="text-xs font-semibold text-emerald-300"
                   >
-                    Assign to:
+                    Statement Card / Account:
                   </label>
                   <select
                     id="target-card-select"
                     value={importTargetCardId}
                     onChange={(e) => setImportTargetCardId(e.target.value)}
-                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-base sm:text-xs text-white"
+                    className="rounded-xl border border-emerald-500/40 bg-slate-950 px-3 py-2 text-base sm:text-xs font-medium text-white"
                   >
-                    <option value="">Checking / Debit / Cash</option>
                     {state.creditCards.map((c) => (
                       <option key={c.id} value={c.id}>
-                        Credit Card: {c.name}
+                        💳 {c.name}
                       </option>
                     ))}
+                    <option value="">🏦 Checking / Debit / Cash</option>
                   </select>
+                  <button
+                    type="button"
+                    onClick={() => cardDialogRef.current?.showModal()}
+                    className="rounded-xl border border-slate-700 bg-slate-950 hover:bg-slate-800 px-2.5 py-2 text-xs font-medium text-emerald-300 cursor-pointer"
+                    title="Add a new Credit Card (e.g. CIBC Costco)"
+                  >
+                    + Add Card
+                  </button>
                 </div>
               </div>
 
@@ -2320,15 +2371,37 @@ export default function BudgetPlannerApp() {
               {stagedRows.length > 0 && (
                 <div className="space-y-3 pt-3 border-t border-slate-800">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-white">
-                      Previewing {stagedRows.length} Extracted Rows (
-                      {
-                        stagedRows.filter(
-                          (r) => !r.matchedByRule && r.txType === "expense"
-                        ).length
-                      }{" "}
-                      uncategorized)
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-white">
+                        Previewing {stagedRows.length} Extracted Rows (
+                        {
+                          stagedRows.filter(
+                            (r) => !r.matchedByRule && r.txType === "expense"
+                          ).length
+                        }{" "}
+                        uncategorized)
+                      </span>
+                      <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1">
+                        <span className="text-[11px] font-medium text-emerald-300">
+                          Card:
+                        </span>
+                        <select
+                          aria-label="Select Card for Staged Import"
+                          value={importTargetCardId}
+                          onChange={(e) =>
+                            setImportTargetCardId(e.target.value)
+                          }
+                          className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-xs font-semibold text-white"
+                        >
+                          {state.creditCards.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              💳 {c.name}
+                            </option>
+                          ))}
+                          <option value="">🏦 Checking / Debit</option>
+                        </select>
+                      </div>
+                    </div>
 
                     <div className="flex flex-wrap items-center gap-2">
                       {stagedRows.some((r) => r.isDuplicate) && (
@@ -2374,6 +2447,7 @@ export default function BudgetPlannerApp() {
                         <tr>
                           <th className="p-2.5">Date</th>
                           <th className="p-2.5">Sanitized Merchant</th>
+                          <th className="p-2.5">Card / Account</th>
                           <th className="p-2.5">Type</th>
                           <th className="p-2.5">Category</th>
                           <th className="p-2.5 text-right">Amount</th>
@@ -2381,93 +2455,101 @@ export default function BudgetPlannerApp() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/70">
-                        {stagedRows.map((r, i) => (
-                          <tr
-                            key={r.dedupHash + i}
-                            className={r.isDuplicate ? "opacity-40" : ""}
-                          >
-                            <td className="p-2.5 text-slate-300">{r.date}</td>
-                            <td className="p-2.5 font-medium text-white">
-                              {r.cleanMerchant}
-                            </td>
-                            <td className="p-2.5 text-slate-300">
-                              <select
-                                aria-label={`Type for ${r.cleanMerchant}`}
-                                value={r.txType}
-                                onChange={(e) => {
-                                  const newType = e.target
-                                    .value as TransactionType;
-                                  setStagedRows((prev) =>
-                                    prev.map((item, idx) =>
-                                      idx === i
-                                        ? {
-                                            ...item,
-                                            txType: newType,
-                                            categoryId:
-                                              newType === "debt_payment" ||
-                                              newType === "interest_charge"
-                                                ? "cat-debt-payment"
-                                                : item.categoryId,
-                                          }
-                                        : item
+                        {stagedRows.map((r, i) => {
+                          const stagedCardName = state.creditCards.find(
+                            (c) => c.id === importTargetCardId
+                          )?.name;
+                          return (
+                            <tr
+                              key={r.dedupHash + i}
+                              className={r.isDuplicate ? "opacity-40" : ""}
+                            >
+                              <td className="p-2.5 text-slate-300">{r.date}</td>
+                              <td className="p-2.5 font-medium text-white">
+                                {r.cleanMerchant}
+                              </td>
+                              <td className="p-2.5 text-emerald-300 font-medium">
+                                {stagedCardName || "Checking / Debit"}
+                              </td>
+                              <td className="p-2.5 text-slate-300">
+                                <select
+                                  aria-label={`Type for ${r.cleanMerchant}`}
+                                  value={r.txType}
+                                  onChange={(e) => {
+                                    const newType = e.target
+                                      .value as TransactionType;
+                                    setStagedRows((prev) =>
+                                      prev.map((item, idx) =>
+                                        idx === i
+                                          ? {
+                                              ...item,
+                                              txType: newType,
+                                              categoryId:
+                                                newType === "debt_payment" ||
+                                                newType === "interest_charge"
+                                                  ? "cat-debt-payment"
+                                                  : item.categoryId,
+                                            }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-200"
+                                >
+                                  <option value="expense">Expense</option>
+                                  <option value="debt_payment">
+                                    Card Payment (Excluded from Spend)
+                                  </option>
+                                  <option value="interest_charge">
+                                    Card Interest Charge
+                                  </option>
+                                  <option value="income">Income</option>
+                                </select>
+                              </td>
+                              <td className="p-2.5">
+                                {state.categories.find(
+                                  (c) => c.id === r.categoryId
+                                )?.name || r.categoryId}
+                              </td>
+                              <td className="p-2.5 text-right font-semibold">
+                                {formatMoney(r.amount, state.currency)}
+                              </td>
+                              <td className="p-2.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setStagedRows((prev) =>
+                                      prev.map((item, idx) =>
+                                        idx === i
+                                          ? {
+                                              ...item,
+                                              isDuplicate: !item.isDuplicate,
+                                            }
+                                          : item
+                                      )
                                     )
-                                  );
-                                }}
-                                className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-200"
-                              >
-                                <option value="expense">Expense</option>
-                                <option value="debt_payment">
-                                  Card Payment (Excluded from Spend)
-                                </option>
-                                <option value="interest_charge">
-                                  Card Interest Charge
-                                </option>
-                                <option value="income">Income</option>
-                              </select>
-                            </td>
-                            <td className="p-2.5">
-                              {state.categories.find(
-                                (c) => c.id === r.categoryId
-                              )?.name || r.categoryId}
-                            </td>
-                            <td className="p-2.5 text-right font-semibold">
-                              {formatMoney(r.amount, state.currency)}
-                            </td>
-                            <td className="p-2.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setStagedRows((prev) =>
-                                    prev.map((item, idx) =>
-                                      idx === i
-                                        ? {
-                                            ...item,
-                                            isDuplicate: !item.isDuplicate,
-                                          }
-                                        : item
-                                    )
-                                  )
-                                }
-                                className="cursor-pointer underline decoration-dotted underline-offset-2"
-                                title="Click to toggle whether to skip or include this row"
-                              >
-                                {r.isDuplicate ? (
-                                  <span className="text-amber-400">
-                                    Skipped (Click to Include)
-                                  </span>
-                                ) : r.matchedByRule ? (
-                                  <span className="text-emerald-400">
-                                    Included (Click to Skip)
-                                  </span>
-                                ) : (
-                                  <span className="text-slate-300">
-                                    Included (Click to Skip)
-                                  </span>
-                                )}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                                  }
+                                  className="cursor-pointer underline decoration-dotted underline-offset-2"
+                                  title="Click to toggle whether to skip or include this row"
+                                >
+                                  {r.isDuplicate ? (
+                                    <span className="text-amber-400">
+                                      Skipped (Click to Include)
+                                    </span>
+                                  ) : r.matchedByRule ? (
+                                    <span className="text-emerald-400">
+                                      Included (Click to Skip)
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-300">
+                                      Included (Click to Skip)
+                                    </span>
+                                  )}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2483,8 +2565,9 @@ export default function BudgetPlannerApp() {
                     Transactions &amp; Card Activity Ledger
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Re-categorizing any merchant automatically saves a local
-                    rule ({state.merchantRules.length} active rules cached).
+                    See or change which Credit Card any transaction belongs to •
+                    Re-categorizing saves a local rule (
+                    {state.merchantRules.length} rules cached).
                   </p>
                 </div>
 
@@ -2498,9 +2581,12 @@ export default function BudgetPlannerApp() {
                     <option value="all">All Cards &amp; Accounts</option>
                     {state.creditCards.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name}
+                        💳 {c.name}
                       </option>
                     ))}
+                    <option value="unassigned">
+                      🏦 Checking / Debit / Unassigned
+                    </option>
                   </select>
 
                   <select
@@ -2520,6 +2606,58 @@ export default function BudgetPlannerApp() {
                 </div>
               </div>
 
+              {/* 1-Click Bulk Assign Shown Rows to a Credit Card */}
+              {filteredTransactions.length > 0 &&
+                state.creditCards.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs">
+                    <span className="text-slate-300">
+                      Showing{" "}
+                      <strong className="text-white">
+                        {filteredTransactions.length}
+                      </strong>{" "}
+                      transaction(s). Need to assign these to a card (e.g. from
+                      a statement you already uploaded)?
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Bulk Assign Target Card"
+                        value={bulkAssignCardId}
+                        onChange={(e) => setBulkAssignCardId(e.target.value)}
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
+                      >
+                        {state.creditCards.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            💳 {c.name}
+                          </option>
+                        ))}
+                        <option value="">🏦 Checking / Debit</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const visibleIds = new Set(
+                            filteredTransactions.map((t) => t.id)
+                          );
+                          setState((prev) => ({
+                            ...prev,
+                            transactions: prev.transactions.map((item) =>
+                              visibleIds.has(item.id)
+                                ? {
+                                    ...item,
+                                    creditCardId: bulkAssignCardId || undefined,
+                                  }
+                                : item
+                            ),
+                          }));
+                        }}
+                        className="rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 px-3 py-1 font-semibold text-emerald-300 cursor-pointer"
+                      >
+                        Assign All {filteredTransactions.length} Shown to Card
+                      </button>
+                    </div>
+                  </div>
+                )}
+
               <div className="overflow-x-auto rounded-xl border border-slate-800">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-950 text-slate-400">
@@ -2535,9 +2673,9 @@ export default function BudgetPlannerApp() {
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {filteredTransactions.map((tx) => {
-                      const cardName = state.creditCards.find(
+                      const matchedCard = state.creditCards.find(
                         (c) => c.id === tx.creditCardId
-                      )?.name;
+                      );
                       return (
                         <tr key={tx.id} className="hover:bg-slate-950/40">
                           <td className="p-3 text-slate-400 whitespace-nowrap">
@@ -2570,8 +2708,38 @@ export default function BudgetPlannerApp() {
                               {tx.isRecurring ? "⟳ Recurring" : "+ Recurring"}
                             </button>
                           </td>
-                          <td className="p-3 text-slate-300">
-                            {cardName || "Checking / Debit"}
+                          <td className="p-3">
+                            <select
+                              aria-label={`Card or Account for ${tx.cleanMerchant}`}
+                              value={matchedCard ? matchedCard.id : ""}
+                              onChange={(e) => {
+                                const nextCardId = e.target.value;
+                                setState((prev) => ({
+                                  ...prev,
+                                  transactions: prev.transactions.map((item) =>
+                                    item.id === tx.id
+                                      ? {
+                                          ...item,
+                                          creditCardId:
+                                            nextCardId || undefined,
+                                        }
+                                      : item
+                                  ),
+                                }));
+                              }}
+                              className={`rounded border px-2 py-1 text-base sm:text-xs font-medium ${
+                                matchedCard
+                                  ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-300"
+                                  : "border-slate-700 bg-slate-950 text-slate-300"
+                              }`}
+                            >
+                              {state.creditCards.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  💳 {c.name}
+                                </option>
+                              ))}
+                              <option value="">🏦 Checking / Debit</option>
+                            </select>
                           </td>
                           <td className="p-3">
                             <span

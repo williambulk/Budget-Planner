@@ -803,9 +803,20 @@ export default function BudgetPlannerApp() {
       transactions: [...newTxs, ...prev.transactions],
     }));
 
+    // Automatically focus the month selector on the imported statement's month
+    // (or "all" if the statement spans two billing months) so imported data is immediately visible
+    const importedMonths = Array.from(
+      new Set(newTxs.map((t) => t.date.slice(0, 7)).filter((m) => m.length === 7))
+    );
+    if (importedMonths.length === 1) {
+      setSelectedMonth(importedMonths[0]);
+    } else if (importedMonths.length > 1) {
+      setSelectedMonth("all");
+    }
+
     setStagedRows([]);
     setImportStatusMsg(
-      `Imported ${newTxs.length} new transaction(s) successfully.`
+      `Imported ${newTxs.length} new transaction(s) (${importedMonths.join(", ")}).`
     );
   }
 

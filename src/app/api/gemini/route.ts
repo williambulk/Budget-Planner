@@ -6,6 +6,48 @@ import { sanitizeMerchantText } from "@/lib/privacy";
 // Allow up to 60s on Vercel for multi-page PDF statement extraction
 export const maxDuration = 60;
 
+/**
+ * Safely parses JSON returned by the model, stripping any markdown code fences
+ * or surrounding prose, and salvaging completed array items if output was truncated.
+ */
+function safeParseModelJson<T>(rawText: string | null | undefined, fallback: T): T {
+  if (!rawText) return fallback;
+  let cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    // Try extracting the outermost {...} object
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        // If a very large transactions array was truncated mid-stream, salvage all complete objects
+        const txArrayStart = cleaned.indexOf('"transactions"');
+        if (txArrayStart !== -1) {
+          const bracketStart = cleaned.indexOf("[", txArrayStart);
+          const lastCompleteObjEnd = cleaned.lastIndexOf("}");
+          if (bracketStart !== -1 && lastCompleteObjEnd > bracketStart) {
+            const salvaged = `${cleaned.slice(firstBrace, lastCompleteObjEnd + 1)}]}`;
+            try {
+              return JSON.parse(salvaged) as T;
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+    return fallback;
+  }
+}
+
 export async function POST(req: NextRequest) {
   // Defense-in-depth session check inside API route
   const sessionCookie = req.cookies.get(SESSION_COOKIE_NAME)?.value;
@@ -43,7 +85,6 @@ export async function POST(req: NextRequest) {
         ? body.categories
         : [];
 
-      // Sanitize every merchant string again on the server before sending to Gemini
       const sanitizedMerchants = Array.from(
         new Set(
           rawMerchants
@@ -106,30 +147,45 @@ Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
         },
       });
 
-      const parsed = JSON.parse(interaction.output_text || '{"mappings":[]}');
+      const parsed = safeParseModelJson(interaction.output_text, {
+        mappings: [],
+      });
       return NextResponse.json(parsed);
     }
 
     // ========================================================================
-    // 2. SCREENSHOT / PDF STATEMENT EXTRACTOR (gemini-3.8-flash, store: false)
+    // 2. SCREENSHOT / PDF STATEMENT EXTRACTOR (store: false)
     // ========================================================================
     if (action === "extract_statement_media") {
-      const base64Data = String(body.base64Data || "");
-      const mimeType = String(body.mimeType || "image/png");
+      const base64Data = String(body.base64Data || "")
+        .replace(/^data:[^;]+;base64,/i, "")
+        .replace(/\s+/g, "");
+      const rawMime = String(body.mimeType || "").toLowerCase().trim();
+      const isPdf =
+        rawMime === "application/pdf" ||
+        String(body.fileName || "").toLowerCase().endsWith(".pdf");
+      const mimeType = isPdf
+        ? "application/pdf"
+        : rawMime.startsWith("image/")
+          ? rawMime
+          : "image/jpeg";
+
       const categories: Array<{ id: string; name: string }> = Array.isArray(
         body.categories
       )
         ? body.categories
         : [];
 
-      if (!base64Data || base64Data.length > 10 * 1024 * 1024) {
+      if (!base64Data || base64Data.length > 12 * 1024 * 1024) {
         return NextResponse.json(
-          { error: "Invalid or oversized file payload (max 7MB)." },
+          {
+            error:
+              "This PDF/image is too large for a single serverless upload (over 3.3 MB). Please download the CSV/OFX statement from your bank or take a screenshot of the transactions list.",
+          },
           { status: 400 }
         );
       }
 
-      const isPdf = mimeType === "application/pdf";
       const categoryListText = categories
         .map((c) => `${c.id}: ${c.name}`)
         .join(", ");
@@ -144,7 +200,7 @@ Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
               properties: {
                 date: {
                   type: "string",
-                  description: "Transaction date in YYYY-MM-DD format",
+                  description: "Transaction date strictly in YYYY-MM-DD format",
                 },
                 clean_merchant: {
                   type: "string",
@@ -193,32 +249,50 @@ Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
             mime_type: mimeType,
           } as const);
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-3.8-flash",
-        store: false,
-        generation_config: {
-          thinking_level: "low",
-        },
-        input: [
-          mediaPart,
-          {
-            type: "text",
-            text: `Extract all financial transactions visible in this bank/credit card screenshot, receipt, or statement.
-IMPORTANT PRIVACY RULE: Never output any account numbers, card digits, or personal names.
-Classify each item's tx_type as "expense", "income", "debt_payment" (credit card bill payment), or "interest_charge" (finance/interest fee).
-Assign the closest category_id from: [${categoryListText}].`,
-          },
-        ],
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: extractionSchema,
-        },
-      });
+      const promptText = `Extract all financial transactions from this bank/credit card statement or screenshot.
+Rules:
+1. Format every date strictly as YYYY-MM-DD (if year is omitted on a statement row, infer the year from the statement header or use 2026).
+2. Never include card numbers, account numbers, or personal names.
+3. Set tx_type to "expense" for purchases, "interest_charge" for interest/finance fees, "debt_payment" for payments toward the credit card bill, or "income" for deposits.
+4. Pick the closest category_id from: [${categoryListText}].`;
 
-      const parsed = JSON.parse(
-        interaction.output_text || '{"transactions":[]}'
-      );
+      let outputText: string | null | undefined = null;
+
+      try {
+        // Primary: gemini-3.5-flash-lite with minimal thinking is ultra-fast (3-6s) on multi-page PDFs
+        const fastInteraction = await ai.interactions.create({
+          model: "gemini-3.5-flash-lite",
+          store: false,
+          generation_config: {
+            thinking_level: "minimal",
+          },
+          input: [mediaPart, { type: "text", text: promptText }],
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: extractionSchema,
+          },
+        });
+        outputText = fastInteraction.output_text;
+      } catch {
+        // Fallback: gemini-3.8-flash with low thinking
+        const fallbackInteraction = await ai.interactions.create({
+          model: "gemini-3.8-flash",
+          store: false,
+          generation_config: {
+            thinking_level: "low",
+          },
+          input: [mediaPart, { type: "text", text: promptText }],
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: extractionSchema,
+          },
+        });
+        outputText = fallbackInteraction.output_text;
+      }
+
+      const parsed = safeParseModelJson(outputText, { transactions: [] });
       return NextResponse.json(parsed);
     }
 
@@ -226,7 +300,6 @@ Assign the closest category_id from: [${categoryListText}].`,
     // 3. DEBT PAYOFF & MONEY LEAK COACH (gemini-3.8-flash, store: false)
     // ========================================================================
     if (action === "generate_debt_insights") {
-      // Only receives pre-aggregated, anonymized numbers — never raw bank files
       const summaryPayload = body.summaryPayload;
 
       const reportSchema = {
@@ -301,7 +374,14 @@ ${JSON.stringify(summaryPayload)}`,
         },
       });
 
-      const report = JSON.parse(interaction.output_text || "{}");
+      const report = safeParseModelJson(interaction.output_text, {
+        headline: "Your Debt Payoff Action Plan",
+        summary: "Review your flexible categories below to free up extra cashflow.",
+        targetCardFocus: "Focus extra payments on your highest-APR card first.",
+        recommendedMonthlyExtraPayment: 100,
+        leaks: [],
+      });
+
       return NextResponse.json({
         report: {
           ...report,

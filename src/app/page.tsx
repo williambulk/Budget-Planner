@@ -24,9 +24,124 @@ import {
 import {
   ParsedStatementRow,
   matchMerchantLocally,
+  normalizeDate,
   parseStatementFileContent,
 } from "@/lib/parser";
 import { simulateDebtPayoff } from "@/lib/debt-engine";
+
+// Safely parse JSON responses so Safari/WebKit never throws raw
+// "The string did not match the expected pattern." when Vercel returns a 413/504 text error
+async function safeFetchJson<T = Record<string, unknown>>(
+  url: string,
+  init: RequestInit
+): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch {
+    throw new Error(
+      "Connection interrupted while processing statement. If this is a large multi-page PDF, try downloading the CSV/OFX from your bank or uploading screenshots."
+    );
+  }
+
+  const rawText = await res.text();
+  if (res.status === 413) {
+    throw new Error(
+      "Statement file is too large for serverless upload (>4.5 MB). Please upload a CSV/OFX file or a screenshot."
+    );
+  }
+  if (res.status === 504) {
+    throw new Error(
+      "Statement extraction timed out. Try a smaller PDF, a screenshot of the transactions page, or a CSV/OFX file."
+    );
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    throw new Error(
+      `Server returned an unexpected response (HTTP ${res.status}). Try uploading a CSV/OFX or smaller PDF/screenshot.`
+    );
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      typeof parsed.error === "string"
+        ? parsed.error
+        : `Request failed (HTTP ${res.status})`;
+    throw new Error(errMsg);
+  }
+
+  return parsed as T;
+}
+
+// Convert File to raw Base64 using FileReader (avoids btoa pattern/stack errors on Safari)
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1).trim() : result.trim());
+    };
+    reader.onerror = () =>
+      reject(new Error("Could not read the selected file on this device."));
+    reader.readAsDataURL(file);
+  });
+}
+
+// Compress mobile screenshots/photos to <=1600px JPEG so uploads are fast and under Vercel limits
+async function compressImageFileToBase64(
+  file: File
+): Promise<{ base64Data: string; mimeType: string }> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 1600;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const scale = Math.min(maxDim / width, maxDim / height);
+          width = Math.round(width * scale);
+          height = Math.round(height * scale);
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          fileToBase64(file).then((b64) =>
+            resolve({ base64Data: b64, mimeType: file.type || "image/jpeg" })
+          );
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        URL.revokeObjectURL(url);
+        const commaIdx = dataUrl.indexOf(",");
+        resolve({
+          base64Data: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl,
+          mimeType: "image/jpeg",
+        });
+      } catch {
+        URL.revokeObjectURL(url);
+        fileToBase64(file).then((b64) =>
+          resolve({ base64Data: b64, mimeType: file.type || "image/jpeg" })
+        );
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      fileToBase64(file).then((b64) =>
+        resolve({ base64Data: b64, mimeType: file.type || "image/jpeg" })
+      );
+    };
+    img.src = url;
+  });
+}
 
 const LOCAL_STORAGE_KEY = "pulsebudget_planner_state_cad_v1";
 
@@ -593,12 +708,22 @@ export default function BudgetPlannerApp() {
 
     try {
       const lowerName = file.name.toLowerCase();
-      if (
+      const isCsvOrOfx =
         lowerName.endsWith(".csv") ||
         lowerName.endsWith(".ofx") ||
         lowerName.endsWith(".qfx") ||
-        file.type === "text/csv"
-      ) {
+        file.type === "text/csv";
+      const isPdf =
+        lowerName.endsWith(".pdf") || file.type === "application/pdf";
+      const isImage =
+        file.type.startsWith("image/") ||
+        lowerName.endsWith(".png") ||
+        lowerName.endsWith(".jpg") ||
+        lowerName.endsWith(".jpeg") ||
+        lowerName.endsWith(".webp") ||
+        lowerName.endsWith(".heic");
+
+      if (isCsvOrOfx) {
         const text = await file.text();
         const rows = parseStatementFileContent(text, {
           isCreditCardStatement: isCardStatement,
@@ -610,29 +735,46 @@ export default function BudgetPlannerApp() {
         setImportStatusMsg(
           `Parsed ${rows.length} row(s) locally (0 tokens used). ${dupCount} duplicate(s) automatically flagged.`
         );
-      } else if (
-        file.type.startsWith("image/") ||
-        file.type === "application/pdf"
-      ) {
-        setImportStatusMsg(
-          `Extracting transactions from ${file.name} via Gemini 3.8 Flash (usually takes 5–12 seconds)...`
-        );
-        // Convert image screenshot or PDF statement to base64 and extract via Gemini 3.8 Flash
-        const arrayBuffer = await file.arrayBuffer();
-        const bytes = new Uint8Array(arrayBuffer);
-        let binary = "";
-        for (let i = 0; i < bytes.byteLength; i++) {
-          binary += String.fromCharCode(bytes[i]);
+      } else if (isPdf || isImage) {
+        if (isPdf && file.size > 3.3 * 1024 * 1024) {
+          throw new Error(
+            `This PDF is ${(file.size / (1024 * 1024)).toFixed(1)} MB, which exceeds Vercel's 4.5 MB serverless upload limit once encoded. Please download the CSV/OFX from your bank or upload screenshots of the transactions page.`
+          );
         }
-        const base64Data = btoa(binary);
 
-        const res = await fetch("/api/gemini", {
+        setImportStatusMsg(
+          `Extracting transactions from ${file.name} via Gemini (usually takes 5–15 seconds)...`
+        );
+
+        let base64Data: string;
+        let normalizedMimeType: string;
+
+        if (isPdf) {
+          base64Data = await fileToBase64(file);
+          normalizedMimeType = "application/pdf";
+        } else {
+          const compressed = await compressImageFileToBase64(file);
+          base64Data = compressed.base64Data;
+          normalizedMimeType = compressed.mimeType;
+        }
+
+        const data = await safeFetchJson<{
+          transactions?: Array<{
+            date: string;
+            clean_merchant: string;
+            amount: number;
+            tx_type: TransactionType;
+            category_id: string;
+            is_recurring: boolean;
+          }>;
+        }>("/api/gemini", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "extract_statement_media",
             base64Data,
-            mimeType: file.type,
+            mimeType: normalizedMimeType,
+            fileName: file.name,
             categories: state.categories.map((c) => ({
               id: c.id,
               name: c.name,
@@ -640,50 +782,57 @@ export default function BudgetPlannerApp() {
           }),
         });
 
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "Failed to extract screenshot/PDF");
-        }
-
+        const validCatIds = new Set(state.categories.map((c) => c.id));
         const extracted: ParsedStatementRow[] = (
           data.transactions || []
-        ).map(
-          (
-            item: {
-              date: string;
-              clean_merchant: string;
-              amount: number;
-              tx_type: TransactionType;
-              category_id: string;
-              is_recurring: boolean;
-            },
-            idx: number
-          ) => {
-            const sanitized = sanitizeMerchantText(item.clean_merchant || "");
-            const dedupHash = computeDedupHash(
-              item.date,
-              item.amount,
-              sanitized,
-              idx
-            );
-            return {
-              date: item.date,
-              amount: Math.abs(Number(item.amount) || 0),
-              txType: item.tx_type || "expense",
-              rawDescription: sanitized,
-              cleanMerchant: sanitized,
-              categoryId: item.category_id || "cat-shopping",
-              isRecurring: Boolean(item.is_recurring),
-              matchedByRule: true,
-              dedupHash,
-              isDuplicate: existingHashes.has(dedupHash),
-            };
-          }
-        );
+        ).map((item, idx) => {
+          const sanitized = sanitizeMerchantText(item.clean_merchant || "");
+          const normDate = normalizeDate(String(item.date || ""));
+          const amt = Math.abs(Number(item.amount) || 0);
+          const localMatch = matchMerchantLocally(
+            sanitized,
+            state.merchantRules
+          );
+          const resolvedCategoryId = localMatch
+            ? localMatch.categoryId
+            : validCatIds.has(item.category_id)
+            ? item.category_id
+            : "cat-shopping";
+          const resolvedMerchant = localMatch
+            ? localMatch.cleanMerchant
+            : sanitized;
+          const dedupHash = computeDedupHash(
+            normDate,
+            amt,
+            resolvedMerchant,
+            idx
+          );
+          const txType: TransactionType =
+            item.tx_type === "income" ||
+            item.tx_type === "debt_payment" ||
+            item.tx_type === "expense"
+              ? item.tx_type
+              : "expense";
+
+          return {
+            date: normDate,
+            amount: amt,
+            txType,
+            rawDescription: sanitized,
+            cleanMerchant: resolvedMerchant,
+            categoryId: resolvedCategoryId,
+            isRecurring: localMatch
+              ? localMatch.isRecurring
+              : Boolean(item.is_recurring),
+            matchedByRule: true,
+            dedupHash,
+            isDuplicate: existingHashes.has(dedupHash),
+          };
+        });
 
         setStagedRows(extracted);
         setImportStatusMsg(
-          `Extracted ${extracted.length} transaction(s) from ${file.name} via Gemini 3.8 Flash (store: false).`
+          `Extracted ${extracted.length} transaction(s) from ${file.name} via Gemini (store: false). Review below and click Commit Import.`
         );
       } else {
         setImportStatusMsg(
@@ -711,7 +860,15 @@ export default function BudgetPlannerApp() {
     setImportStatusMsg("Categorizing unknown merchants with Gemini 3.5 Flash-Lite...");
 
     try {
-      const res = await fetch("/api/gemini", {
+      const data = await safeFetchJson<{
+        mappings?: Array<{
+          raw_description: string;
+          clean_merchant: string;
+          match_pattern: string;
+          category_id: string;
+          is_recurring: boolean;
+        }>;
+      }>("/api/gemini", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -726,18 +883,7 @@ export default function BudgetPlannerApp() {
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Batch categorization failed");
-      }
-
-      const mappings: Array<{
-        raw_description: string;
-        clean_merchant: string;
-        match_pattern: string;
-        category_id: string;
-        is_recurring: boolean;
-      }> = data.mappings || [];
+      const mappings = data.mappings || [];
 
       const mapByRaw = new Map(
         mappings.map((m) => [m.raw_description.toUpperCase(), m])
@@ -793,7 +939,7 @@ export default function BudgetPlannerApp() {
 
     const newTxs: Transaction[] = nonDuplicates.map((r, i) => ({
       id: `tx-imp-${Date.now()}-${i}`,
-      date: r.date,
+      date: normalizeDate(r.date),
       amount: r.amount,
       txType: r.txType,
       cleanMerchant: r.cleanMerchant,
@@ -813,7 +959,11 @@ export default function BudgetPlannerApp() {
     // Automatically focus the month selector on the imported statement's month
     // (or "all" if the statement spans two billing months) so imported data is immediately visible
     const importedMonths = Array.from(
-      new Set(newTxs.map((t) => t.date.slice(0, 7)).filter((m) => m.length === 7))
+      new Set(
+        newTxs
+          .map((t) => t.date.slice(0, 7))
+          .filter((m) => /^\d{4}-\d{2}$/.test(m))
+      )
     );
     if (importedMonths.length === 1) {
       setSelectedMonth(importedMonths[0]);
@@ -823,7 +973,9 @@ export default function BudgetPlannerApp() {
 
     setStagedRows([]);
     setImportStatusMsg(
-      `Imported ${newTxs.length} new transaction(s) (${importedMonths.join(", ")}).`
+      `Imported ${newTxs.length} new transaction(s)${
+        importedMonths.length > 0 ? ` (${importedMonths.join(", ")})` : ""
+      }.`
     );
   }
 
@@ -855,7 +1007,7 @@ export default function BudgetPlannerApp() {
         topMerchants: analytics.topMerchants,
       };
 
-      const res = await fetch("/api/gemini", {
+      const data = await safeFetchJson<{ report: AiCoachReport }>("/api/gemini", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -863,11 +1015,6 @@ export default function BudgetPlannerApp() {
           summaryPayload,
         }),
       });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not generate AI insights.");
-      }
 
       const report: AiCoachReport = data.report;
       setState((prev) => ({

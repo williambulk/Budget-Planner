@@ -953,9 +953,14 @@ export default function BudgetPlannerApp() {
       source: "csv",
     }));
 
+    const incomingHashes = new Set(newTxs.map((t) => t.dedupHash));
+
     setState((prev) => ({
       ...prev,
-      transactions: [...newTxs, ...prev.transactions],
+      transactions: [
+        ...newTxs,
+        ...prev.transactions.filter((t) => !incomingHashes.has(t.dedupHash)),
+      ],
     }));
 
     // Automatically focus the month selector on the imported statement's month
@@ -2325,7 +2330,25 @@ export default function BudgetPlannerApp() {
                       uncategorized)
                     </span>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {stagedRows.some((r) => r.isDuplicate) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setStagedRows((prev) =>
+                              prev.map((row) => ({
+                                ...row,
+                                isDuplicate: false,
+                              }))
+                            )
+                          }
+                          className="rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-300 cursor-pointer"
+                        >
+                          Re-include All{" "}
+                          {stagedRows.filter((r) => r.isDuplicate).length}{" "}
+                          Skipped Duplicate(s)
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={importLoading}

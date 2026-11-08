@@ -142,8 +142,7 @@ export function classifyTransactionType(
     (isCreditCardStatement &&
       (upper.includes("PAYMENT") ||
         upper.includes("PAIEMENT") ||
-        upper.includes("PYMT") ||
-        signedAmount > 0))
+        upper.includes("PYMT")))
   ) {
     return "debt_payment";
   }

@@ -211,9 +211,8 @@ export default function BudgetPlannerApp() {
   );
   const [txFilterCard, setTxFilterCard] = useState<string>("all");
   const [txFilterType, setTxFilterType] = useState<string>("all");
-  const [bulkAssignCardId, setBulkAssignCardId] = useState<string>("");
 
-  // Ensure importTargetCardId and bulkAssignCardId always point to an existing card
+  // Ensure importTargetCardId always points to an existing card
   // (fixes stale "card-1" ID after clicking "Start Fresh" and adding your own cards)
   useEffect(() => {
     const validIds = new Set(state.creditCards.map((c) => c.id));
@@ -222,12 +221,7 @@ export default function BudgetPlannerApp() {
     } else if (!importTargetCardId && state.creditCards.length > 0) {
       setImportTargetCardId(state.creditCards[0].id);
     }
-    if (bulkAssignCardId && !validIds.has(bulkAssignCardId)) {
-      setBulkAssignCardId(state.creditCards[0]?.id || "");
-    } else if (!bulkAssignCardId && state.creditCards.length > 0) {
-      setBulkAssignCardId(state.creditCards[0].id);
-    }
-  }, [state.creditCards, importTargetCardId, bulkAssignCardId]);
+  }, [state.creditCards, importTargetCardId]);
 
   // 1. Load initial state from localStorage, then check cloud sync
   useEffect(() => {
@@ -614,7 +608,6 @@ export default function BudgetPlannerApp() {
       creditCards: [...prev.creditCards, card],
     }));
     setImportTargetCardId(card.id);
-    setBulkAssignCardId(card.id);
 
     setNewCardName("");
     setNewCardBalance("");
@@ -1201,17 +1194,6 @@ export default function BudgetPlannerApp() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab("insights")}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                activeTab === "insights"
-                  ? "bg-emerald-500 text-slate-950 font-semibold"
-                  : "text-slate-300 hover:text-white"
-              }`}
-            >
-              2. Where Money Went &amp; AI Coach
-            </button>
-            <button
-              type="button"
               onClick={() => setActiveTab("transactions")}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
                 activeTab === "transactions"
@@ -1219,7 +1201,18 @@ export default function BudgetPlannerApp() {
                   : "text-slate-300 hover:text-white"
               }`}
             >
-              3. Import Statements &amp; Ledger ({state.transactions.length})
+              2. Import Statements &amp; Ledger ({state.transactions.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("insights")}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                activeTab === "insights"
+                  ? "bg-emerald-500 text-slate-950 font-semibold"
+                  : "text-slate-300 hover:text-white"
+              }`}
+            >
+              3. Where Money Went &amp; AI Coach
             </button>
           </nav>
 
@@ -2606,58 +2599,6 @@ export default function BudgetPlannerApp() {
                 </div>
               </div>
 
-              {/* 1-Click Bulk Assign Shown Rows to a Credit Card */}
-              {filteredTransactions.length > 0 &&
-                state.creditCards.length > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs">
-                    <span className="text-slate-300">
-                      Showing{" "}
-                      <strong className="text-white">
-                        {filteredTransactions.length}
-                      </strong>{" "}
-                      transaction(s). Need to assign these to a card (e.g. from
-                      a statement you already uploaded)?
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        aria-label="Bulk Assign Target Card"
-                        value={bulkAssignCardId}
-                        onChange={(e) => setBulkAssignCardId(e.target.value)}
-                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
-                      >
-                        {state.creditCards.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            💳 {c.name}
-                          </option>
-                        ))}
-                        <option value="">🏦 Checking / Debit</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const visibleIds = new Set(
-                            filteredTransactions.map((t) => t.id)
-                          );
-                          setState((prev) => ({
-                            ...prev,
-                            transactions: prev.transactions.map((item) =>
-                              visibleIds.has(item.id)
-                                ? {
-                                    ...item,
-                                    creditCardId: bulkAssignCardId || undefined,
-                                  }
-                                : item
-                            ),
-                          }));
-                        }}
-                        className="rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 px-3 py-1 font-semibold text-emerald-300 cursor-pointer"
-                      >
-                        Assign All {filteredTransactions.length} Shown to Card
-                      </button>
-                    </div>
-                  </div>
-                )}
-
               <div className="overflow-x-auto rounded-xl border border-slate-800">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-950 text-slate-400">
@@ -2846,18 +2787,7 @@ export default function BudgetPlannerApp() {
               : "text-slate-400"
           }`}
         >
-          Debt &amp; Savings
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab("insights")}
-          className={`py-2 rounded-xl text-xs font-semibold ${
-            activeTab === "insights"
-              ? "bg-emerald-500 text-slate-950"
-              : "text-slate-400"
-          }`}
-        >
-          Spending &amp; AI
+          1. Debt &amp; Savings
         </button>
         <button
           type="button"
@@ -2868,7 +2798,18 @@ export default function BudgetPlannerApp() {
               : "text-slate-400"
           }`}
         >
-          Import &amp; Ledger
+          2. Import &amp; Ledger
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("insights")}
+          className={`py-2 rounded-xl text-xs font-semibold ${
+            activeTab === "insights"
+              ? "bg-emerald-500 text-slate-950"
+              : "text-slate-400"
+          }`}
+        >
+          3. Spending &amp; AI
         </button>
       </nav>
 

@@ -224,35 +224,89 @@ export default function BudgetPlannerApp() {
     }
   }, [state.creditCards, importTargetCardId]);
 
-  // 1. Load initial state from localStorage, then check cloud sync
+  // 1. Load initial state from localStorage, then reconcile with Supabase cloud sync
+  // Never overwrite local transactions with an older cloud snapshot if a previous sync dropped
   useEffect(() => {
+    let localParsed: PlannerState | null = null;
     try {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed && Array.isArray(parsed.creditCards)) {
+          localParsed = parsed as PlannerState;
           setState(parsed);
         }
       }
     } catch {
       // ignore local storage parse errors
     }
-    setHydrated(true);
 
-    // Check if Supabase cloud snapshot exists
+    // Helper: if current selectedMonth has 0 transactions but state has transactions in other months,
+    // automatically switch selectedMonth so imported October statements don't appear "missing" on refresh
+    const autoSelectVisibleMonth = (txs: Transaction[]) => {
+      if (!Array.isArray(txs) || txs.length === 0) return;
+      const currentYM = new Date().toISOString().slice(0, 7);
+      const hasCurrentMonth = txs.some((t) => t.date.startsWith(currentYM));
+      if (!hasCurrentMonth) {
+        const months = Array.from(
+          new Set(
+            txs
+              .map((t) => t.date.slice(0, 7))
+              .filter((m) => /^\d{4}-\d{2}$/.test(m))
+          )
+        ).sort();
+        if (months.length === 1) {
+          setSelectedMonth(months[0]);
+        } else if (months.length > 1) {
+          setSelectedMonth("all");
+        }
+      }
+    };
+
+    if (localParsed?.transactions?.length) {
+      autoSelectVisibleMonth(localParsed.transactions);
+    }
+
+    // Check if Supabase cloud snapshot exists and safely merge any unsynced local transactions
     fetch("/api/sync")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data?.cloudEnabled) {
-          if (data.state && Array.isArray(data.state.creditCards)) {
-            setState(data.state);
-            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data.state));
+        if (data?.cloudEnabled && data.state && Array.isArray(data.state.creditCards)) {
+          const cloudState = data.state as PlannerState;
+          const cloudTxs: Transaction[] = Array.isArray(cloudState.transactions)
+            ? cloudState.transactions
+            : [];
+          const localTxs: Transaction[] = Array.isArray(localParsed?.transactions)
+            ? localParsed!.transactions
+            : [];
+
+          // Merge transactions by dedupHash so a dropped connection never wipes local imports
+          const seenHashes = new Set(cloudTxs.map((t) => t.dedupHash));
+          const mergedTxs = [
+            ...cloudTxs,
+            ...localTxs.filter((t) => t.dedupHash && !seenHashes.has(t.dedupHash)),
+          ];
+
+          const mergedState: PlannerState = {
+            ...cloudState,
+            transactions: mergedTxs,
+          };
+
+          setState(mergedState);
+          autoSelectVisibleMonth(mergedTxs);
+          try {
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(mergedState));
+          } catch {
+            // ignore quota error
           }
           setSyncStatus("synced");
         }
       })
       .catch(() => {
         setSyncStatus("local");
+      })
+      .finally(() => {
+        setHydrated(true);
       });
   }, []);
 
@@ -1024,13 +1078,47 @@ export default function BudgetPlannerApp() {
 
     const incomingHashes = new Set(newTxs.map((t) => t.dedupHash));
 
-    setState((prev) => ({
-      ...prev,
-      transactions: [
-        ...newTxs,
-        ...prev.transactions.filter((t) => !incomingHashes.has(t.dedupHash)),
-      ],
-    }));
+    setState((prev) => {
+      const nextState: PlannerState = {
+        ...prev,
+        transactions: [
+          ...newTxs,
+          ...prev.transactions.filter((t) => !incomingHashes.has(t.dedupHash)),
+        ],
+      };
+
+      // Save immediately to localStorage and push to Supabase Cloud right away (no debounce delay)
+      try {
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(nextState));
+      } catch {
+        // ignore quota error
+      }
+      setSyncStatus("syncing");
+      fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state: nextState }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          const nowStr = new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          });
+          setLastSavedAt(nowStr);
+          if (res?.cloudEnabled && res?.saved) {
+            setSyncStatus("synced");
+          } else {
+            setSyncStatus("local");
+          }
+        })
+        .catch(() => {
+          setSyncStatus("error");
+        });
+
+      return nextState;
+    });
 
     // Automatically focus the month selector on the imported statement's month
     // (or "all" if the statement spans two billing months) so imported data is immediately visible
@@ -1112,20 +1200,33 @@ export default function BudgetPlannerApp() {
   }
 
   function handleClearDemoData() {
-    setState((prev) => ({
-      ...prev,
-      monthlyTakeHomeIncome: 0,
-      incomeSources: [],
-      automatedBankBills: [],
-      extraMonthlyDebtBudget: 0,
-      creditCards: [],
-      savingsGoals: prev.savingsGoals.map((g) => ({
-        ...g,
-        currentAmount: 0,
-      })),
-      transactions: [],
-      latestAiReport: undefined,
-    }));
+    setState((prev) => {
+      const resetState: PlannerState = {
+        ...prev,
+        monthlyTakeHomeIncome: 0,
+        incomeSources: [],
+        automatedBankBills: [],
+        extraMonthlyDebtBudget: 0,
+        creditCards: [],
+        savingsGoals: prev.savingsGoals.map((g) => ({
+          ...g,
+          currentAmount: 0,
+        })),
+        transactions: [],
+        latestAiReport: undefined,
+      };
+      try {
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(resetState));
+      } catch {
+        // ignore quota error
+      }
+      fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state: resetState }),
+      }).catch(() => {});
+      return resetState;
+    });
     setConfirmingReset(false);
     settingsDialogRef.current?.close();
   }
@@ -2659,6 +2760,29 @@ export default function BudgetPlannerApp() {
                   </select>
                 </div>
               </div>
+
+              {filteredTransactions.length === 0 &&
+                state.transactions.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+                    <span>
+                      No transactions match your current filter (Month:{" "}
+                      <strong>{selectedMonth}</strong>), but you have{" "}
+                      <strong>{state.transactions.length}</strong> saved
+                      transaction(s) in other months or cards.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMonth("all");
+                        setTxFilterCard("all");
+                        setTxFilterType("all");
+                      }}
+                      className="rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold px-3 py-1 cursor-pointer"
+                    >
+                      Show All {state.transactions.length} Saved Transactions
+                    </button>
+                  </div>
+                )}
 
               <div className="overflow-x-auto rounded-xl border border-slate-800">
                 <table className="w-full text-left text-xs">

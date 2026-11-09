@@ -312,12 +312,27 @@ export default function BudgetPlannerApp() {
     Array<{ role: "user" | "coach"; text: string }>
   >([]);
 
-  // Transaction & Month filter state
+  // Transaction & Month filter & sort state (defaults to Date: Newest to Oldest)
   const [selectedMonth, setSelectedMonth] = useState<string>(() =>
     new Date().toISOString().slice(0, 7)
   );
   const [txFilterCard, setTxFilterCard] = useState<string>("all");
   const [txFilterType, setTxFilterType] = useState<string>("all");
+  const [txSortField, setTxSortField] = useState<
+    "date" | "merchant" | "card" | "type" | "category" | "amount"
+  >("date");
+  const [txSortDir, setTxSortDir] = useState<"asc" | "desc">("desc");
+
+  function handleToggleTxSort(
+    field: "date" | "merchant" | "card" | "type" | "category" | "amount"
+  ) {
+    if (txSortField === field) {
+      setTxSortDir((prev) => (prev === "desc" ? "asc" : "desc"));
+    } else {
+      setTxSortField(field);
+      setTxSortDir(field === "date" || field === "amount" ? "desc" : "asc");
+    }
+  }
 
   // Ensure importTargetCardId always points to an existing card
   // (fixes stale "card-1" ID after clicking "Start Fresh" and adding your own cards)
@@ -958,7 +973,7 @@ export default function BudgetPlannerApp() {
           isCreditCardStatement: isCardStatement,
           rules: state.merchantRules,
           existingDedupHashes: existingHashes,
-        });
+        }).sort((a, b) => b.date.localeCompare(a.date));
         setStagedRows(rows);
         const dupCount = rows.filter((r) => r.isDuplicate).length;
         setImportStatusMsg(
@@ -1061,6 +1076,7 @@ export default function BudgetPlannerApp() {
           };
         });
 
+        extracted.sort((a, b) => b.date.localeCompare(a.date));
         setStagedRows(extracted);
         setImportStatusMsg(
           `Extracted ${extracted.length} transaction(s) from ${file.name} via Gemini (store: false). Review below and click Commit Import.`
@@ -1468,7 +1484,10 @@ export default function BudgetPlannerApp() {
 
   const filteredTransactions = useMemo(() => {
     const validCardIds = new Set(state.creditCards.map((c) => c.id));
-    return state.transactions.filter((t) => {
+    const cardNameMap = new Map(state.creditCards.map((c) => [c.id, c.name]));
+    const catNameMap = new Map(state.categories.map((c) => [c.id, c.name]));
+
+    const filtered = state.transactions.filter((t) => {
       if (selectedMonth !== "all" && !t.date.startsWith(selectedMonth)) {
         return false;
       }
@@ -1484,12 +1503,54 @@ export default function BudgetPlannerApp() {
       }
       return true;
     });
+
+    const dirMultiplier = txSortDir === "asc" ? 1 : -1;
+
+    return [...filtered].sort((a, b) => {
+      let cmp = 0;
+      switch (txSortField) {
+        case "date":
+          cmp = a.date.localeCompare(b.date);
+          break;
+        case "merchant":
+          cmp = a.cleanMerchant.localeCompare(b.cleanMerchant);
+          break;
+        case "card": {
+          const cardA =
+            (a.creditCardId && cardNameMap.get(a.creditCardId)) ||
+            "Checking / Debit";
+          const cardB =
+            (b.creditCardId && cardNameMap.get(b.creditCardId)) ||
+            "Checking / Debit";
+          cmp = cardA.localeCompare(cardB);
+          break;
+        }
+        case "type":
+          cmp = a.txType.localeCompare(b.txType);
+          break;
+        case "category": {
+          const catA = catNameMap.get(a.categoryId) || a.categoryId;
+          const catB = catNameMap.get(b.categoryId) || b.categoryId;
+          cmp = catA.localeCompare(catB);
+          break;
+        }
+        case "amount":
+          cmp = a.amount - b.amount;
+          break;
+      }
+      if (cmp !== 0) return cmp * dirMultiplier;
+      // Tiebreaker: always newest date first
+      return b.date.localeCompare(a.date);
+    });
   }, [
     state.transactions,
     state.creditCards,
+    state.categories,
     selectedMonth,
     txFilterCard,
     txFilterType,
+    txSortField,
+    txSortDir,
   ]);
 
   return (
@@ -3081,12 +3142,102 @@ export default function BudgetPlannerApp() {
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-950 text-slate-400">
                     <tr>
-                      <th className="p-3">Date</th>
-                      <th className="p-3">Merchant</th>
-                      <th className="p-3">Card / Account</th>
-                      <th className="p-3">Type</th>
-                      <th className="p-3">Category (Auto-Rule)</th>
-                      <th className="p-3 text-right">Amount</th>
+                      <th className="p-3">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTxSort("date")}
+                          className="inline-flex items-center gap-1 font-semibold hover:text-white cursor-pointer"
+                        >
+                          <span>Date</span>
+                          <span className="text-[10px] text-emerald-400">
+                            {txSortField === "date"
+                              ? txSortDir === "desc"
+                                ? "↓"
+                                : "↑"
+                              : "↕"}
+                          </span>
+                        </button>
+                      </th>
+                      <th className="p-3">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTxSort("merchant")}
+                          className="inline-flex items-center gap-1 font-semibold hover:text-white cursor-pointer"
+                        >
+                          <span>Merchant</span>
+                          <span className="text-[10px] text-emerald-400">
+                            {txSortField === "merchant"
+                              ? txSortDir === "desc"
+                                ? "↓"
+                                : "↑"
+                              : "↕"}
+                          </span>
+                        </button>
+                      </th>
+                      <th className="p-3">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTxSort("card")}
+                          className="inline-flex items-center gap-1 font-semibold hover:text-white cursor-pointer"
+                        >
+                          <span>Card / Account</span>
+                          <span className="text-[10px] text-emerald-400">
+                            {txSortField === "card"
+                              ? txSortDir === "desc"
+                                ? "↓"
+                                : "↑"
+                              : "↕"}
+                          </span>
+                        </button>
+                      </th>
+                      <th className="p-3">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTxSort("type")}
+                          className="inline-flex items-center gap-1 font-semibold hover:text-white cursor-pointer"
+                        >
+                          <span>Type</span>
+                          <span className="text-[10px] text-emerald-400">
+                            {txSortField === "type"
+                              ? txSortDir === "desc"
+                                ? "↓"
+                                : "↑"
+                              : "↕"}
+                          </span>
+                        </button>
+                      </th>
+                      <th className="p-3">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTxSort("category")}
+                          className="inline-flex items-center gap-1 font-semibold hover:text-white cursor-pointer"
+                        >
+                          <span>Category (Auto-Rule)</span>
+                          <span className="text-[10px] text-emerald-400">
+                            {txSortField === "category"
+                              ? txSortDir === "desc"
+                                ? "↓"
+                                : "↑"
+                              : "↕"}
+                          </span>
+                        </button>
+                      </th>
+                      <th className="p-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTxSort("amount")}
+                          className="inline-flex items-center justify-end gap-1 font-semibold hover:text-white cursor-pointer ml-auto"
+                        >
+                          <span>Amount</span>
+                          <span className="text-[10px] text-emerald-400">
+                            {txSortField === "amount"
+                              ? txSortDir === "desc"
+                                ? "↓"
+                                : "↑"
+                              : "↕"}
+                          </span>
+                        </button>
+                      </th>
                       <th className="p-3 text-right w-10"></th>
                     </tr>
                   </thead>

@@ -145,6 +145,107 @@ async function compressImageFileToBase64(
 
 const LOCAL_STORAGE_KEY = "pulsebudget_planner_state_cad_v1";
 
+// Render inline Markdown (**bold**, *italic*, `code`) into clean React elements without raw asterisks
+function renderInlineFormatting(text: string): React.ReactNode[] {
+  if (!text) return [];
+  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)/g;
+  const parts = text.split(tokenRegex);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-white">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[11px] text-emerald-300"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return (
+        <em key={idx} className="italic text-slate-100">
+          {part.slice(1, -1)}
+        </em>
+      );
+    }
+    // Strip any stray unmatched **
+    return part.replace(/\*\*/g, "");
+  });
+}
+
+// Render multi-line AI markdown responses (headings, bullet lists, numbered lists, paragraphs)
+function renderFormattedAiText(rawText: string): React.ReactNode {
+  if (!rawText) return null;
+  const lines = rawText.split(/\r?\n/);
+
+  return (
+    <div className="space-y-1.5">
+      {lines.map((rawLine, idx) => {
+        const line = rawLine.trim();
+        if (!line) {
+          return <div key={idx} className="h-1" />;
+        }
+
+        // Markdown heading (e.g., ### Summary)
+        const headingMatch = line.match(/^#{1,4}\s+(.*)$/);
+        if (headingMatch) {
+          return (
+            <h4
+              key={idx}
+              className="text-xs font-bold text-emerald-300 pt-1"
+            >
+              {renderInlineFormatting(headingMatch[1])}
+            </h4>
+          );
+        }
+
+        // Bullet list item (*, -, •)
+        const bulletMatch = line.match(/^(?:[*•-]\s+)(.*)$/);
+        if (bulletMatch) {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="text-emerald-400 font-bold select-none mt-0.5">
+                •
+              </span>
+              <span className="flex-1 leading-relaxed">
+                {renderInlineFormatting(bulletMatch[1])}
+              </span>
+            </div>
+          );
+        }
+
+        // Numbered list item (1. , 2. )
+        const numMatch = line.match(/^(\d+)\.\s+(.*)$/);
+        if (numMatch) {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="text-emerald-400 font-bold select-none min-w-[1rem]">
+                {numMatch[1]}.
+              </span>
+              <span className="flex-1 leading-relaxed">
+                {renderInlineFormatting(numMatch[2])}
+              </span>
+            </div>
+          );
+        }
+
+        return (
+          <p key={idx} className="leading-relaxed">
+            {renderInlineFormatting(line)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
 type ActiveTab = "debt" | "insights" | "transactions";
 
 export default function BudgetPlannerApp() {
@@ -2355,13 +2456,16 @@ export default function BudgetPlannerApp() {
                 <div className="mt-6 space-y-4 pt-5 border-t border-slate-800">
                   <div>
                     <h3 className="text-base font-bold text-emerald-300">
-                      {state.latestAiReport.headline}
+                      {renderInlineFormatting(state.latestAiReport.headline)}
                     </h3>
                     <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                      {state.latestAiReport.summary}
+                      {renderInlineFormatting(state.latestAiReport.summary)}
                     </p>
                     <p className="text-xs text-amber-300 mt-1.5 font-medium">
-                      Target Focus: {state.latestAiReport.targetCardFocus}
+                      Target Focus:{" "}
+                      {renderInlineFormatting(
+                        state.latestAiReport.targetCardFocus
+                      )}
                     </p>
                   </div>
 
@@ -2374,7 +2478,7 @@ export default function BudgetPlannerApp() {
                         <div>
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-bold text-white">
-                              {leak.title}
+                              {renderInlineFormatting(leak.title)}
                             </span>
                             <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-bold text-emerald-400">
                               Save{" "}
@@ -2386,10 +2490,11 @@ export default function BudgetPlannerApp() {
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-400 mt-1">
-                            Source: {leak.categoryOrMerchant}
+                            Source:{" "}
+                            {renderInlineFormatting(leak.categoryOrMerchant)}
                           </p>
                           <p className="text-xs text-slate-300 mt-2">
-                            {leak.actionStep}
+                            {renderInlineFormatting(leak.actionStep)}
                           </p>
                         </div>
 
@@ -2461,7 +2566,7 @@ export default function BudgetPlannerApp() {
                     {coachChatHistory.map((msg, i) => (
                       <div
                         key={i}
-                        className={`rounded-xl p-3 leading-relaxed whitespace-pre-wrap ${
+                        className={`rounded-xl p-3 leading-relaxed ${
                           msg.role === "user"
                             ? "bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 ml-6"
                             : "bg-slate-900 border border-slate-800 text-slate-200 mr-4"
@@ -2470,7 +2575,9 @@ export default function BudgetPlannerApp() {
                         <span className="block text-[10px] font-bold uppercase tracking-wider mb-1 text-slate-400">
                           {msg.role === "user" ? "You" : "Gemini Coach"}
                         </span>
-                        {msg.text}
+                        {msg.role === "user"
+                          ? msg.text
+                          : renderFormattedAiText(msg.text)}
                       </div>
                     ))}
                     {coachAskLoading && (

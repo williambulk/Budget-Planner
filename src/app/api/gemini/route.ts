@@ -132,20 +132,23 @@ export async function POST(req: NextRequest) {
         required: ["mappings"],
       };
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-3.5-flash-lite",
-        store: false,
-        generation_config: {
-          thinking_level: "minimal",
-        },
-        input: `You are a financial transaction categorizer. Map each anonymized merchant string to the best matching category_id from this list: [${categoryListText}].
+      const interaction = await ai.interactions.create(
+        {
+          model: "gemini-3.5-flash-lite",
+          store: false,
+          generation_config: {
+            thinking_level: "minimal",
+          },
+          input: `You are a financial transaction categorizer. Map each anonymized merchant string to the best matching category_id from this list: [${categoryListText}].
 Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema,
+          },
         },
-      });
+        { timeout_ms: 8000, maxRetries: 0 }
+      );
 
       const parsed = safeParseModelJson(interaction.output_text, {
         mappings: [],
@@ -260,35 +263,41 @@ Rules:
 
       try {
         // Primary: gemini-3.5-flash-lite with minimal thinking is ultra-fast (3-6s) on multi-page PDFs
-        const fastInteraction = await ai.interactions.create({
-          model: "gemini-3.5-flash-lite",
-          store: false,
-          generation_config: {
-            thinking_level: "minimal",
+        const fastInteraction = await ai.interactions.create(
+          {
+            model: "gemini-3.5-flash-lite",
+            store: false,
+            generation_config: {
+              thinking_level: "minimal",
+            },
+            input: [mediaPart, { type: "text", text: promptText }],
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: extractionSchema,
+            },
           },
-          input: [mediaPart, { type: "text", text: promptText }],
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: extractionSchema,
-          },
-        });
+          { timeout_ms: 8500, maxRetries: 0 }
+        );
         outputText = fastInteraction.output_text;
       } catch {
         // Fallback: gemini-3.8-flash with low thinking
-        const fallbackInteraction = await ai.interactions.create({
-          model: "gemini-3.8-flash",
-          store: false,
-          generation_config: {
-            thinking_level: "low",
+        const fallbackInteraction = await ai.interactions.create(
+          {
+            model: "gemini-3.8-flash",
+            store: false,
+            generation_config: {
+              thinking_level: "low",
+            },
+            input: [mediaPart, { type: "text", text: promptText }],
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: extractionSchema,
+            },
           },
-          input: [mediaPart, { type: "text", text: promptText }],
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: extractionSchema,
-          },
-        });
+          { timeout_ms: 8500, maxRetries: 0 }
+        );
         outputText = fallbackInteraction.output_text;
       }
 
@@ -297,10 +306,14 @@ Rules:
     }
 
     // ========================================================================
-    // 3. DEBT PAYOFF & MONEY LEAK COACH (gemini-3.8-flash, store: false)
+    // 3. DEBT PAYOFF & MONEY LEAK COACH (gemini-3.5-flash-lite, store: false)
     // ========================================================================
     if (action === "generate_debt_insights") {
-      const summaryPayload = body.summaryPayload;
+      const summaryPayload = body.summaryPayload || {};
+
+      // Build a deterministic, math-backed fallback report from the user's real numbers
+      // so the coach NEVER times out on Vercel Hobby (10s limit) even if the API is slow
+      const fallbackReport = buildDeterministicCoachReport(summaryPayload);
 
       const reportSchema = {
         type: "object",
@@ -357,34 +370,62 @@ Rules:
         ],
       };
 
-      const interaction = await ai.interactions.create({
-        model: "gemini-3.8-flash",
-        store: false,
-        generation_config: {
-          thinking_level: "low",
-        },
-        input: `You are an empathetic, sharp Personal Debt Payoff & Savings Coach.
+      try {
+        // Use gemini-3.5-flash-lite with minimal thinking and a strict 7.5s timeout
+        // so it completes in ~2-3s and never hits Vercel's 10s serverless timeout
+        const interactionPromise = ai.interactions.create(
+          {
+            model: "gemini-3.5-flash-lite",
+            store: false,
+            generation_config: {
+              thinking_level: "minimal",
+            },
+            input: `You are an empathetic, sharp Personal Debt Payoff & Savings Coach.
 The user's main goal is to pay off debt split across multiple credit cards and build savings.
 Analyze this anonymized monthly financial summary (category totals, recurring charges, top merchants, and credit card APRs/balances) and return 3 concrete "Money Leak" opportunities showing how redirecting that cash shaves months and interest off their credit card debt:
 ${JSON.stringify(summaryPayload)}`,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: reportSchema,
-        },
-      });
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: reportSchema,
+            },
+          },
+          { timeout_ms: 7500, maxRetries: 0 }
+        );
 
-      const report = safeParseModelJson(interaction.output_text, {
-        headline: "Your Debt Payoff Action Plan",
-        summary: "Review your flexible categories below to free up extra cashflow.",
-        targetCardFocus: "Focus extra payments on your highest-APR card first.",
-        recommendedMonthlyExtraPayment: 100,
-        leaks: [],
-      });
+        const timeoutPromise = new Promise<null>((resolve) =>
+          setTimeout(() => resolve(null), 7500)
+        );
+
+        const interaction = await Promise.race([
+          interactionPromise,
+          timeoutPromise,
+        ]);
+
+        if (interaction && interaction.output_text) {
+          const parsed = safeParseModelJson(
+            interaction.output_text,
+            fallbackReport
+          );
+          const finalReport =
+            Array.isArray(parsed.leaks) && parsed.leaks.length > 0
+              ? parsed
+              : fallbackReport;
+
+          return NextResponse.json({
+            report: {
+              ...finalReport,
+              generatedAt: new Date().toISOString(),
+            },
+          });
+        }
+      } catch {
+        // Fall through to deterministic math-backed report below
+      }
 
       return NextResponse.json({
         report: {
-          ...report,
+          ...fallbackReport,
           generatedAt: new Date().toISOString(),
         },
       });
@@ -396,4 +437,185 @@ ${JSON.stringify(summaryPayload)}`,
       err instanceof Error ? err.message : "Gemini API request failed";
     return NextResponse.json({ error: message }, { status: 500 });
   }
+}
+
+/**
+ * Computes a personalized, data-driven Debt Payoff & Money Leak Coach Report
+ * directly from the user's category spending, top merchants, and credit cards.
+ */
+function buildDeterministicCoachReport(summaryPayload: Record<string, unknown>) {
+  const cards = Array.isArray(summaryPayload.creditCards)
+    ? (summaryPayload.creditCards as Array<{
+        label?: string;
+        balance?: number;
+        apr?: number;
+        minimumPayment?: number;
+      }>)
+    : [];
+  const categories = Array.isArray(summaryPayload.categorySpending)
+    ? (summaryPayload.categorySpending as Array<{
+        category?: string;
+        bucket?: string;
+        spentThisMonth?: number;
+        monthlySoftTarget?: number;
+      }>)
+    : [];
+  const topMerchants = Array.isArray(summaryPayload.topMerchants)
+    ? (summaryPayload.topMerchants as Array<{
+        merchant?: string;
+        total?: number;
+        count?: number;
+        isRecurring?: boolean;
+      }>)
+    : [];
+
+  const totalDebt = cards.reduce(
+    (sum, c) => sum + (Number(c.balance) || 0),
+    0
+  );
+  const highestAprCard = [...cards].sort(
+    (a, b) => (Number(b.apr) || 0) - (Number(a.apr) || 0)
+  )[0];
+  const avgApr =
+    highestAprCard && Number(highestAprCard.apr) > 0
+      ? Number(highestAprCard.apr)
+      : 20.99;
+
+  // Sort flexible categories by highest actual spend (or overspend vs target)
+  const activeCategories = [...categories]
+    .filter((c) => (Number(c.spentThisMonth) || 0) > 0)
+    .sort(
+      (a, b) => (Number(b.spentThisMonth) || 0) - (Number(a.spentThisMonth) || 0)
+    );
+
+  const leaks: Array<{
+    title: string;
+    categoryOrMerchant: string;
+    estimatedMonthlySavings: number;
+    monthsShavedOffDebt: number;
+    interestSavedEstimate: number;
+    actionStep: string;
+  }> = [];
+
+  // Helper to estimate months shaved and interest saved from extra monthly payment
+  const estimateDebtImpact = (monthlySavings: number) => {
+    const cleanSavings = Math.max(15, Math.round(monthlySavings));
+    if (totalDebt <= 0) {
+      return {
+        estimatedMonthlySavings: cleanSavings,
+        monthsShavedOffDebt: 1,
+        interestSavedEstimate: Math.round(cleanSavings * 3),
+      };
+    }
+    const baseMonths = Math.max(
+      2,
+      Number(summaryPayload.projectedMonthsToDebtFree) || 18
+    );
+    const monthsShaved = Math.max(
+      1,
+      Math.min(
+        baseMonths - 1,
+        Math.round((cleanSavings * baseMonths) / Math.max(500, totalDebt) * 1.3)
+      )
+    );
+    const interestSaved = Math.max(
+      25,
+      Math.round(cleanSavings * monthsShaved * (avgApr / 100) * 1.4)
+    );
+    return {
+      estimatedMonthlySavings: cleanSavings,
+      monthsShavedOffDebt: monthsShaved,
+      interestSavedEstimate: interestSaved,
+    };
+  };
+
+  // Leak 1: Top flexible or highest-spend category
+  const flexibleTop =
+    activeCategories.find((c) => c.bucket === "flexible_spend") ||
+    activeCategories[0];
+  if (flexibleTop && Number(flexibleTop.spentThisMonth) > 0) {
+    const spent = Number(flexibleTop.spentThisMonth);
+    const target = Number(flexibleTop.monthlySoftTarget) || 0;
+    const rawSave =
+      target > 0 && spent > target ? spent - target : spent * 0.25;
+    const impact = estimateDebtImpact(Math.max(25, rawSave));
+    leaks.push({
+      title: `Trim ${flexibleTop.category} by 25%`,
+      categoryOrMerchant: `${flexibleTop.category} ($${Math.round(spent)} spent)`,
+      ...impact,
+      actionStep: `Cap ${flexibleTop.category} at $${Math.max(
+        0,
+        Math.round(spent - impact.estimatedMonthlySavings)
+      )}/mo and route the $${impact.estimatedMonthlySavings} difference straight to ${
+        highestAprCard?.label || "your highest-APR card"
+      }.`,
+    });
+  }
+
+  // Leak 2: Top merchant by total spend
+  const topMerch = topMerchants[0];
+  if (topMerch && Number(topMerch.total) > 0) {
+    const mSpent = Number(topMerch.total);
+    const mCount = Number(topMerch.count) || 1;
+    const impact = estimateDebtImpact(Math.max(20, mSpent * 0.25));
+    leaks.push({
+      title: `Optimize ${topMerch.merchant} Spend`,
+      categoryOrMerchant: `${topMerch.merchant} (${mCount} visit${
+        mCount > 1 ? "s" : ""
+      } • $${Math.round(mSpent)})`,
+      ...impact,
+      actionStep: `Cut 1 in 4 purchases or swap to lower-cost items at ${
+        topMerch.merchant
+      } to free up $${impact.estimatedMonthlySavings}/mo toward debt payoff.`,
+    });
+  }
+
+  // Leak 3: Second highest flexible category or recurring subscription audit
+  const secondCat = activeCategories.find(
+    (c) => c.category !== flexibleTop?.category
+  );
+  if (secondCat && Number(secondCat.spentThisMonth) > 0) {
+    const spent2 = Number(secondCat.spentThisMonth);
+    const impact = estimateDebtImpact(Math.max(20, spent2 * 0.2));
+    leaks.push({
+      title: `Tighten ${secondCat.category}`,
+      categoryOrMerchant: `${secondCat.category} ($${Math.round(spent2)} spent)`,
+      ...impact,
+      actionStep: `Reducing ${secondCat.category} by 20% unlocks an extra $${impact.estimatedMonthlySavings}/mo to accelerate your debt-free date.`,
+    });
+  }
+
+  while (leaks.length < 3) {
+    const impact = estimateDebtImpact(45);
+    leaks.push({
+      title: "Recurring Subscription & Fee Audit",
+      categoryOrMerchant: "Subscriptions & Bank Fees",
+      ...impact,
+      actionStep:
+        "Pause 1–2 underused streaming or app subscriptions while in Debt Attack mode and send that $45/mo to your top-priority card.",
+    });
+  }
+
+  const totalLeakSavings = leaks
+    .slice(0, 3)
+    .reduce((s, l) => s + l.estimatedMonthlySavings, 0);
+
+  const targetFocusText = highestAprCard
+    ? `Attack ${highestAprCard.label} first (${highestAprCard.apr}% APR, $${Math.round(
+        Number(highestAprCard.balance) || 0
+      )} balance) to stop the highest interest burn.`
+    : "Focus all extra monthly surplus on your highest-APR credit card first.";
+
+  return {
+    headline: `Redirecting $${totalLeakSavings}/mo from your top spending leaks will supercharge your debt payoff`,
+    summary: `Based on your imported statements, your biggest opportunities are in ${leaks
+      .slice(0, 2)
+      .map((l) => l.categoryOrMerchant)
+      .join(" and ")}. Reallocating $${totalLeakSavings}/mo directly toward your card balances cuts both interest charges and months in debt.`,
+    targetCardFocus: targetFocusText,
+    recommendedMonthlyExtraPayment:
+      (Number(summaryPayload.currentExtraMonthlyDebtBudget) || 0) +
+      totalLeakSavings,
+    leaks: leaks.slice(0, 3),
+  };
 }

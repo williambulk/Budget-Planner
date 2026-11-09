@@ -154,6 +154,7 @@ export default function BudgetPlannerApp() {
   const [syncStatus, setSyncStatus] = useState<
     "local" | "syncing" | "synced" | "error"
   >("local");
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
 
   // Quick-Add Modal (<dialog>) state
   const quickAddDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -265,6 +266,7 @@ export default function BudgetPlannerApp() {
     }
 
     const timer = setTimeout(() => {
+      setSyncStatus("syncing");
       fetch("/api/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -272,15 +274,57 @@ export default function BudgetPlannerApp() {
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((res) => {
+          const nowStr = new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          });
+          setLastSavedAt(nowStr);
           if (res?.cloudEnabled && res?.saved) {
             setSyncStatus("synced");
+          } else {
+            setSyncStatus("local");
           }
         })
-        .catch(() => {});
-    }, 1200);
+        .catch(() => {
+          setSyncStatus("error");
+        });
+    }, 1000);
 
     return () => clearTimeout(timer);
   }, [state, hydrated]);
+
+  // Manual Save & Cloud Sync trigger (in case of connection drop or before closing)
+  async function handleManualSave() {
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // ignore quota error
+    }
+
+    setSyncStatus("syncing");
+    try {
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state }),
+      });
+      const data = res.ok ? await res.json() : null;
+      const nowStr = new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      setLastSavedAt(nowStr);
+      if (data?.cloudEnabled && data?.saved) {
+        setSyncStatus("synced");
+      } else {
+        setSyncStatus("local");
+      }
+    } catch {
+      setSyncStatus("error");
+    }
+  }
 
   // 3. Multi-Card Debt Payoff Simulation
   const debtSim = useMemo(() => {
@@ -1250,17 +1294,34 @@ export default function BudgetPlannerApp() {
               </button>
             </div>
 
-            <span
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-400"
-              title="Data is saved locally immediately and synced to Supabase when configured"
+            <button
+              type="button"
+              onClick={handleManualSave}
+              disabled={syncStatus === "syncing"}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 hover:border-emerald-500/40 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-300 hover:text-white cursor-pointer transition"
+              title="Click to manually save & sync to cloud now"
             >
               <span
                 className={`h-2 w-2 rounded-full ${
-                  syncStatus === "synced" ? "bg-emerald-400" : "bg-sky-400"
+                  syncStatus === "synced"
+                    ? "bg-emerald-400"
+                    : syncStatus === "syncing"
+                      ? "bg-amber-400 animate-pulse"
+                      : syncStatus === "error"
+                        ? "bg-rose-400"
+                        : "bg-sky-400"
                 }`}
               />
-              {syncStatus === "synced" ? "Cloud Synced" : "Local Vault"}
-            </span>
+              <span>
+                {syncStatus === "syncing"
+                  ? "Saving..."
+                  : syncStatus === "synced"
+                    ? "Saved • Sync Now"
+                    : syncStatus === "error"
+                      ? "Offline • Retry Save"
+                      : "Save"}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -2774,6 +2835,48 @@ export default function BudgetPlannerApp() {
             </section>
           </div>
         )}
+
+        {/* Bottom Manual Save & Cloud Sync Confirmation Bar */}
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/75 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                syncStatus === "synced"
+                  ? "bg-emerald-400"
+                  : syncStatus === "syncing"
+                    ? "bg-amber-400 animate-pulse"
+                    : syncStatus === "error"
+                      ? "bg-rose-400"
+                      : "bg-sky-400"
+              }`}
+            />
+            <div className="text-xs">
+              <span className="font-semibold text-white">
+                {syncStatus === "syncing"
+                  ? "Saving changes to Local Vault & Cloud..."
+                  : syncStatus === "synced"
+                    ? "All edits saved to Local Vault & Supabase Cloud"
+                    : syncStatus === "error"
+                      ? "Saved on device (Cloud connection dropped — click Save to retry)"
+                      : "All edits saved to Local Vault"}
+              </span>
+              {lastSavedAt && (
+                <span className="text-slate-400 ml-2">
+                  (Last saved at {lastSavedAt})
+                </span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleManualSave}
+            disabled={syncStatus === "syncing"}
+            className="rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-semibold px-4 py-2 text-xs transition cursor-pointer shrink-0"
+          >
+            {syncStatus === "syncing" ? "Saving..." : "✓ Save Changes Now"}
+          </button>
+        </section>
       </main>
 
       {/* Mobile Bottom Navigation Bar */}

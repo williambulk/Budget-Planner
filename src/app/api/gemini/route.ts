@@ -431,6 +431,90 @@ ${JSON.stringify(summaryPayload)}`,
       });
     }
 
+    // ========================================================================
+    // 4. INTERACTIVE Q&A WITH PERSONALIZED FINANCIAL CONTEXT (store: false)
+    // ========================================================================
+    if (action === "ask_financial_coach") {
+      const question = String(body.question || "").trim().slice(0, 600);
+      const contextPayload = body.contextPayload || {};
+      const history: Array<{ role: string; text: string }> = Array.isArray(
+        body.history
+      )
+        ? body.history.slice(-6)
+        : [];
+
+      if (!question) {
+        return NextResponse.json(
+          { error: "Please enter a question." },
+          { status: 400 }
+        );
+      }
+
+      const historyText =
+        history.length > 0
+          ? `\nRecent conversation:\n${history
+              .map(
+                (h) =>
+                  `${h.role === "user" ? "User" : "Coach"}: ${String(
+                    h.text || ""
+                  ).slice(0, 400)}`
+              )
+              .join("\n")}\n`
+          : "";
+
+      const prompt = `You are PulseBudget's Personal Financial & Debt Payoff Coach.
+You have access to the user's anonymized financial context (all PII stripped locally):
+${JSON.stringify(contextPayload)}
+${historyText}
+User's Question: "${question}"
+
+Instructions:
+- Give a direct, specific, math-grounded answer tailored to their actual credit cards, APRs, category spending, merchants, and monthly cashflow surplus.
+- Keep your response concise (3-6 short bullet points or 2 short paragraphs) and easy to scan on mobile.
+- Mention exact numbers, card names, or merchant names from their context whenever relevant.`;
+
+      try {
+        const interactionPromise = ai.interactions.create(
+          {
+            model: "gemini-3.5-flash-lite",
+            store: false,
+            generation_config: {
+              thinking_level: "minimal",
+            },
+            input: prompt,
+          },
+          { timeout_ms: 8000, maxRetries: 0 }
+        );
+
+        const timeoutPromise = new Promise<null>((resolve) =>
+          setTimeout(() => resolve(null), 8000)
+        );
+
+        const interaction = await Promise.race([
+          interactionPromise,
+          timeoutPromise,
+        ]);
+
+        if (interaction && interaction.output_text?.trim()) {
+          return NextResponse.json({
+            answer: interaction.output_text.trim(),
+          });
+        }
+      } catch {
+        // Fall through to deterministic answer below if API is rate-limited
+      }
+
+      const fallbackReport = buildDeterministicCoachReport(
+        contextPayload as Record<string, unknown>
+      );
+      return NextResponse.json({
+        answer: `${fallbackReport.headline}.\n\n• ${fallbackReport.targetCardFocus}\n• ${fallbackReport.summary}\n• Top action: ${
+          fallbackReport.leaks[0]?.actionStep ||
+          "Direct any extra monthly surplus toward your highest-APR credit card."
+        }`,
+      });
+    }
+
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (err: unknown) {
     const message =

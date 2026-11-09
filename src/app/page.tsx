@@ -205,6 +205,11 @@ export default function BudgetPlannerApp() {
   // AI Coach state
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [coachQuestion, setCoachQuestion] = useState("");
+  const [coachAskLoading, setCoachAskLoading] = useState(false);
+  const [coachChatHistory, setCoachChatHistory] = useState<
+    Array<{ role: "user" | "coach"; text: string }>
+  >([]);
 
   // Transaction & Month filter state
   const [selectedMonth, setSelectedMonth] = useState<string>(() =>
@@ -1191,6 +1196,93 @@ export default function BudgetPlannerApp() {
       );
     } finally {
       setAiLoading(false);
+    }
+  }
+
+  // Ask custom questions to Gemini tailored to the user's financial context
+  async function handleAskFinancialCoach(presetQuestion?: string) {
+    const q = (presetQuestion ?? coachQuestion).trim();
+    if (!q || coachAskLoading) return;
+
+    if (!presetQuestion) {
+      setCoachQuestion("");
+    }
+    const nextHistory = [
+      ...coachChatHistory,
+      { role: "user" as const, text: q },
+    ];
+    setCoachChatHistory(nextHistory);
+    setCoachAskLoading(true);
+    setAiError(null);
+
+    try {
+      const cardNameById = new Map(
+        state.creditCards.map((c) => [c.id, c.name])
+      );
+      const catNameById = new Map(state.categories.map((c) => [c.id, c.name]));
+
+      const contextPayload = {
+        selectedMonth,
+        currency: state.currency,
+        monthlyTakeHomeIncome: analytics.effectiveIncome,
+        automatedBankBills: (state.automatedBankBills || []).map((b) => ({
+          name: b.name,
+          monthlyAmount: b.monthlyAmount,
+        })),
+        availableMonthlySurplus: analytics.availableSurplus,
+        currentExtraMonthlyDebtBudget: state.extraMonthlyDebtBudget,
+        payoffStrategy: state.strategy,
+        projectedMonthsToDebtFree: debtSim.monthsToPayoff,
+        monthlyPureInterestCost: debtSim.monthlyInterestBurn,
+        creditCards: state.creditCards.map((c) => ({
+          label: c.name,
+          balance: c.currentBalance,
+          apr: c.apr,
+          minimumPayment: c.minimumPayment,
+        })),
+        categorySpending: analytics.categoryBreakdowns.map((c) => ({
+          category: c.name,
+          bucket: c.bucket,
+          spentThisMonth: c.spent,
+          monthlySoftTarget: c.monthlySoftTarget,
+        })),
+        topMerchants: analytics.topMerchants,
+        recentTransactionsSample: filteredTransactions.slice(0, 40).map((t) => ({
+          date: t.date,
+          merchant: t.cleanMerchant,
+          amount: t.amount,
+          type: t.txType,
+          category: catNameById.get(t.categoryId) || t.categoryId,
+          card: (t.creditCardId && cardNameById.get(t.creditCardId)) || "Checking/Debit",
+        })),
+      };
+
+      const data = await safeFetchJson<{ answer: string }>("/api/gemini", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ask_financial_coach",
+          question: q,
+          contextPayload,
+          history: coachChatHistory.slice(-6),
+        }),
+      });
+
+      setCoachChatHistory((prev) => [
+        ...prev,
+        {
+          role: "coach",
+          text:
+            data.answer ||
+            "Focus your extra monthly cashflow on your highest-APR credit card first.",
+        },
+      ]);
+    } catch (err: unknown) {
+      setAiError(
+        err instanceof Error ? err.message : "Could not reach AI Coach."
+      );
+    } finally {
+      setCoachAskLoading(false);
     }
   }
 
@@ -2319,6 +2411,100 @@ export default function BudgetPlannerApp() {
                   </div>
                 </div>
               )}
+
+              {/* Interactive Q&A with Personalized Financial Context */}
+              <div className="mt-6 pt-5 border-t border-slate-800/90 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      Ask Gemini About Your Expenses &amp; Debt Plan
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Tailored to your imported cards, APRs, categories, and
+                      merchants (Zero-PII • store: false)
+                    </p>
+                  </div>
+                  {coachChatHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCoachChatHistory([])}
+                      className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      Clear chat
+                    </button>
+                  )}
+                </div>
+
+                {/* Quick-Tap Starter Question Chips */}
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    "Which card should I pay extra on first?",
+                    "Where can I realistically cut $200/mo?",
+                    "Which card or merchant had my highest spending?",
+                    "How can I pay off my debt in under 12 months?",
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={coachAskLoading}
+                      onClick={() => handleAskFinancialCoach(preset)}
+                      className="rounded-lg border border-slate-700/80 bg-slate-950/70 hover:border-emerald-500/50 hover:text-emerald-300 px-2.5 py-1 text-[11px] text-slate-300 transition cursor-pointer"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Chat Transcript */}
+                {coachChatHistory.length > 0 && (
+                  <div className="max-h-80 overflow-y-auto space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 text-xs">
+                    {coachChatHistory.map((msg, i) => (
+                      <div
+                        key={i}
+                        className={`rounded-xl p-3 leading-relaxed whitespace-pre-wrap ${
+                          msg.role === "user"
+                            ? "bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 ml-6"
+                            : "bg-slate-900 border border-slate-800 text-slate-200 mr-4"
+                        }`}
+                      >
+                        <span className="block text-[10px] font-bold uppercase tracking-wider mb-1 text-slate-400">
+                          {msg.role === "user" ? "You" : "Gemini Coach"}
+                        </span>
+                        {msg.text}
+                      </div>
+                    ))}
+                    {coachAskLoading && (
+                      <div className="text-xs text-emerald-300 animate-pulse px-2 py-1">
+                        Gemini is analyzing your cards and transactions...
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Question Input Form */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleAskFinancialCoach();
+                  }}
+                  className="flex flex-col sm:flex-row gap-2"
+                >
+                  <input
+                    type="text"
+                    value={coachQuestion}
+                    onChange={(e) => setCoachQuestion(e.target.value)}
+                    placeholder="Ask anything (e.g., How much did I spend at Costco? What if I put $300/mo extra on Capital One?)"
+                    className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-base sm:text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={coachAskLoading || !coachQuestion.trim()}
+                    className="rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold px-4 py-2.5 text-xs transition cursor-pointer shrink-0"
+                  >
+                    {coachAskLoading ? "Thinking..." : "Ask Gemini"}
+                  </button>
+                </form>
+              </div>
             </section>
 
             {/* Category Burn-Rate Pacing vs. Top Merchants */}

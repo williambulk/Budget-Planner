@@ -144,6 +144,40 @@ async function compressImageFileToBase64(
 }
 
 const LOCAL_STORAGE_KEY = "pulsebudget_planner_state_cad_v1";
+const LOCAL_SYNC_META_KEY = "pulsebudget_sync_meta_v1";
+const LOCAL_PRE_SYNC_BACKUP_KEY = "pulsebudget_planner_backup_pre_sync_v1";
+
+interface LocalSyncMeta {
+  lastSyncedCloudAt: string | null;
+  dirty: boolean;
+}
+
+function readSyncMeta(): LocalSyncMeta {
+  try {
+    const raw = localStorage.getItem(LOCAL_SYNC_META_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        lastSyncedCloudAt:
+          typeof parsed?.lastSyncedCloudAt === "string"
+            ? parsed.lastSyncedCloudAt
+            : null,
+        dirty: Boolean(parsed?.dirty),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { lastSyncedCloudAt: null, dirty: false };
+}
+
+function writeSyncMeta(meta: LocalSyncMeta) {
+  try {
+    localStorage.setItem(LOCAL_SYNC_META_KEY, JSON.stringify(meta));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 // Render inline Markdown (**bold**, *italic*, `code`) into clean React elements without raw asterisks
 function renderInlineFormatting(text: string): React.ReactNode[] {
@@ -256,6 +290,11 @@ export default function BudgetPlannerApp() {
     "local" | "syncing" | "synced" | "error"
   >("local");
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [pendingCloudConflict, setPendingCloudConflict] = useState<{
+    cloudState: PlannerState;
+    cloudUpdatedAt: string | null;
+  } | null>(null);
+  const skipNextAutoPushRef = useRef(true);
 
   // Quick-Add Modal (<dialog>) state
   const quickAddDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -388,40 +427,110 @@ export default function BudgetPlannerApp() {
       autoSelectVisibleMonth(localParsed.transactions);
     }
 
-    // Check if Supabase cloud snapshot exists and safely merge any unsynced local transactions
+    // Check if Supabase cloud snapshot exists — NEVER silently overwrite local vault data
     fetch("/api/sync")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data?.cloudEnabled && data.state && Array.isArray(data.state.creditCards)) {
-          const cloudState = data.state as PlannerState;
-          const cloudTxs: Transaction[] = Array.isArray(cloudState.transactions)
-            ? cloudState.transactions
-            : [];
-          const localTxs: Transaction[] = Array.isArray(localParsed?.transactions)
-            ? localParsed!.transactions
-            : [];
+        if (!data?.cloudEnabled) {
+          setSyncStatus("local");
+          return;
+        }
 
-          // Merge transactions by dedupHash so a dropped connection never wipes local imports
-          const seenHashes = new Set(cloudTxs.map((t) => t.dedupHash));
-          const mergedTxs = [
-            ...cloudTxs,
-            ...localTxs.filter((t) => t.dedupHash && !seenHashes.has(t.dedupHash)),
-          ];
+        const cloudState =
+          data.state && Array.isArray(data.state.creditCards)
+            ? (data.state as PlannerState)
+            : null;
+        const cloudUpdatedAt =
+          typeof data.updatedAt === "string" ? data.updatedAt : null;
 
-          const mergedState: PlannerState = {
-            ...cloudState,
-            transactions: mergedTxs,
-          };
+        // Case 1: Empty local browser — restore from Supabase cloud
+        if (!localParsed) {
+          if (cloudState) {
+            skipNextAutoPushRef.current = true;
+            setState(cloudState);
+            autoSelectVisibleMonth(cloudState.transactions || []);
+            try {
+              localStorage.setItem(
+                LOCAL_STORAGE_KEY,
+                JSON.stringify(cloudState)
+              );
+            } catch {
+              // ignore quota error
+            }
+            writeSyncMeta({
+              lastSyncedCloudAt: cloudUpdatedAt,
+              dirty: false,
+            });
+            setSyncStatus("synced");
+          }
+          return;
+        }
 
-          setState(mergedState);
-          autoSelectVisibleMonth(mergedTxs);
+        // Case 2: Cloud has no snapshot yet — keep local vault and let auto-sync upload it
+        if (!cloudState) {
+          skipNextAutoPushRef.current = false;
+          writeSyncMeta({ lastSyncedCloudAt: null, dirty: true });
+          setSyncStatus("local");
+          return;
+        }
+
+        // Case 3: Local and cloud are already identical
+        if (JSON.stringify(localParsed) === JSON.stringify(cloudState)) {
+          skipNextAutoPushRef.current = true;
+          writeSyncMeta({
+            lastSyncedCloudAt: cloudUpdatedAt,
+            dirty: false,
+          });
+          setSyncStatus("synced");
+          return;
+        }
+
+        const meta = readSyncMeta();
+
+        // Case 4: This browser had NO unsynced local edits AND cloud was updated on another device
+        if (
+          !meta.dirty &&
+          meta.lastSyncedCloudAt &&
+          cloudUpdatedAt &&
+          cloudUpdatedAt > meta.lastSyncedCloudAt
+        ) {
+          skipNextAutoPushRef.current = true;
           try {
-            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(mergedState));
+            localStorage.setItem(
+              LOCAL_PRE_SYNC_BACKUP_KEY,
+              JSON.stringify(localParsed)
+            );
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(cloudState));
           } catch {
             // ignore quota error
           }
+          setState(cloudState);
+          autoSelectVisibleMonth(cloudState.transactions || []);
+          writeSyncMeta({
+            lastSyncedCloudAt: cloudUpdatedAt,
+            dirty: false,
+          });
           setSyncStatus("synced");
+          return;
         }
+
+        // Case 5: This browser has unsynced local edits and cloud has NOT changed since our last sync
+        if (
+          meta.dirty &&
+          meta.lastSyncedCloudAt &&
+          cloudUpdatedAt &&
+          meta.lastSyncedCloudAt === cloudUpdatedAt
+        ) {
+          skipNextAutoPushRef.current = false;
+          setSyncStatus("local");
+          return;
+        }
+
+        // Case 6: Local vault differs from cloud (e.g. offline edits while Supabase was paused).
+        // Keep local vault intact, pause auto-push, and let the user explicitly push Local -> Cloud.
+        skipNextAutoPushRef.current = true;
+        setPendingCloudConflict({ cloudState, cloudUpdatedAt });
+        setSyncStatus("local");
       })
       .catch(() => {
         setSyncStatus("local");
@@ -434,10 +543,28 @@ export default function BudgetPlannerApp() {
   // 2. Persist state to localStorage and debounced cloud sync
   useEffect(() => {
     if (!hydrated) return;
+
+    if (skipNextAutoPushRef.current) {
+      skipNextAutoPushRef.current = false;
+      return;
+    }
+
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
     } catch {
       // ignore quota error
+    }
+
+    const prevMeta = readSyncMeta();
+    writeSyncMeta({
+      lastSyncedCloudAt: prevMeta.lastSyncedCloudAt,
+      dirty: true,
+    });
+
+    // Never auto-push while a cloud conflict banner is awaiting the user's choice
+    if (pendingCloudConflict) {
+      setSyncStatus("local");
+      return;
     }
 
     const timer = setTimeout(() => {
@@ -456,6 +583,13 @@ export default function BudgetPlannerApp() {
           });
           setLastSavedAt(nowStr);
           if (res?.cloudEnabled && res?.saved) {
+            writeSyncMeta({
+              lastSyncedCloudAt:
+                typeof res.updatedAt === "string"
+                  ? res.updatedAt
+                  : new Date().toISOString(),
+              dirty: false,
+            });
             setSyncStatus("synced");
           } else {
             setSyncStatus("local");
@@ -467,9 +601,9 @@ export default function BudgetPlannerApp() {
     }, 1000);
 
     return () => clearTimeout(timer);
-  }, [state, hydrated]);
+  }, [state, hydrated, pendingCloudConflict]);
 
-  // Manual Save & Cloud Sync trigger (in case of connection drop or before closing)
+  // Manual Save & Cloud Sync trigger (always pushes current Local Vault -> Supabase Cloud)
   async function handleManualSave() {
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
@@ -492,6 +626,15 @@ export default function BudgetPlannerApp() {
       });
       setLastSavedAt(nowStr);
       if (data?.cloudEnabled && data?.saved) {
+        writeSyncMeta({
+          lastSyncedCloudAt:
+            typeof data.updatedAt === "string"
+              ? data.updatedAt
+              : new Date().toISOString(),
+          dirty: false,
+        });
+        skipNextAutoPushRef.current = true;
+        setPendingCloudConflict(null);
         setSyncStatus("synced");
       } else {
         setSyncStatus("local");
@@ -499,6 +642,25 @@ export default function BudgetPlannerApp() {
     } catch {
       setSyncStatus("error");
     }
+  }
+
+  function handleReplaceLocalWithCloud() {
+    if (!pendingCloudConflict) return;
+    const { cloudState, cloudUpdatedAt } = pendingCloudConflict;
+    try {
+      localStorage.setItem(LOCAL_PRE_SYNC_BACKUP_KEY, JSON.stringify(state));
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(cloudState));
+    } catch {
+      // ignore quota error
+    }
+    skipNextAutoPushRef.current = true;
+    setState(cloudState);
+    writeSyncMeta({
+      lastSyncedCloudAt: cloudUpdatedAt,
+      dirty: false,
+    });
+    setPendingCloudConflict(null);
+    setSyncStatus("synced");
   }
 
   // 3. Multi-Card Debt Payoff Simulation
@@ -1220,6 +1382,11 @@ export default function BudgetPlannerApp() {
       } catch {
         // ignore quota error
       }
+      const prevMeta = readSyncMeta();
+      writeSyncMeta({
+        lastSyncedCloudAt: prevMeta.lastSyncedCloudAt,
+        dirty: true,
+      });
       setSyncStatus("syncing");
       fetch("/api/sync", {
         method: "POST",
@@ -1235,6 +1402,14 @@ export default function BudgetPlannerApp() {
           });
           setLastSavedAt(nowStr);
           if (res?.cloudEnabled && res?.saved) {
+            writeSyncMeta({
+              lastSyncedCloudAt:
+                typeof res.updatedAt === "string"
+                  ? res.updatedAt
+                  : new Date().toISOString(),
+              dirty: false,
+            });
+            setPendingCloudConflict(null);
             setSyncStatus("synced");
           } else {
             setSyncStatus("local");
@@ -1434,11 +1609,30 @@ export default function BudgetPlannerApp() {
       } catch {
         // ignore quota error
       }
+      const prevResetMeta = readSyncMeta();
+      writeSyncMeta({
+        lastSyncedCloudAt: prevResetMeta.lastSyncedCloudAt,
+        dirty: true,
+      });
       fetch("/api/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ state: resetState }),
-      }).catch(() => {});
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (res?.cloudEnabled && res?.saved) {
+            writeSyncMeta({
+              lastSyncedCloudAt:
+                typeof res.updatedAt === "string"
+                  ? res.updatedAt
+                  : new Date().toISOString(),
+              dirty: false,
+            });
+            setPendingCloudConflict(null);
+          }
+        })
+        .catch(() => {});
       return resetState;
     });
     setConfirmingReset(false);
@@ -1711,6 +1905,85 @@ export default function BudgetPlannerApp() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 pt-6 space-y-6">
+        {pendingCloudConflict && (
+          <section className="rounded-2xl border border-amber-500/50 bg-amber-500/10 p-4 shadow-lg">
+            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-amber-400" />
+                  <h2 className="text-sm font-semibold text-amber-200">
+                    Local Vault Protected — Ready to Sync Up to Supabase
+                  </h2>
+                </div>
+                <p className="text-xs text-slate-300">
+                  Your local offline data differs from the older Supabase cloud
+                  backup. Cloud auto-overwrite is paused so your local updates
+                  stay intact.
+                </p>
+                <div className="flex flex-wrap gap-x-5 gap-y-1 pt-1 text-[11px] text-slate-300">
+                  <span>
+                    <strong className="text-emerald-300">
+                      This Device (Local):
+                    </strong>{" "}
+                    {state.transactions.length} tx • {state.creditCards.length}{" "}
+                    cards •{" "}
+                    {formatMoney(
+                      state.creditCards.reduce(
+                        (s, c) => s + (c.currentBalance || 0),
+                        0
+                      ),
+                      state.currency
+                    )}{" "}
+                    debt
+                  </span>
+                  <span>
+                    <strong className="text-slate-400">
+                      Supabase Cloud
+                      {pendingCloudConflict.cloudUpdatedAt
+                        ? ` (${new Date(pendingCloudConflict.cloudUpdatedAt).toLocaleDateString()})`
+                        : ""}
+                      :
+                    </strong>{" "}
+                    {(pendingCloudConflict.cloudState.transactions || []).length}{" "}
+                    tx •{" "}
+                    {(pendingCloudConflict.cloudState.creditCards || []).length}{" "}
+                    cards •{" "}
+                    {formatMoney(
+                      (pendingCloudConflict.cloudState.creditCards || []).reduce(
+                        (s, c) => s + (c.currentBalance || 0),
+                        0
+                      ),
+                      pendingCloudConflict.cloudState.currency || state.currency
+                    )}{" "}
+                    debt
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleManualSave}
+                  disabled={syncStatus === "syncing"}
+                  className="rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3.5 py-2 text-xs transition cursor-pointer disabled:opacity-60"
+                >
+                  {syncStatus === "syncing"
+                    ? "Uploading..."
+                    : "⬆ Push Local Vault to Cloud"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReplaceLocalWithCloud}
+                  disabled={syncStatus === "syncing"}
+                  className="rounded-lg border border-slate-700 hover:border-slate-500 bg-slate-900/90 text-slate-300 hover:text-white px-3 py-2 text-xs transition cursor-pointer"
+                  title="Saves a local backup first, then loads the cloud snapshot"
+                >
+                  ⬇ Use Cloud Copy Instead
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* Top 4-Bucket Cashflow Waterfall Summary */}
         <section className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <div className="rounded-2xl border border-emerald-500/30 bg-slate-900/80 p-4">

@@ -147,7 +147,7 @@ Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
             schema,
           },
         },
-        { timeout_ms: 8000, maxRetries: 0 }
+        { timeout_ms: 20000, maxRetries: 0 }
       );
 
       const parsed = safeParseModelJson(interaction.output_text, {
@@ -252,18 +252,39 @@ Input merchant strings: ${JSON.stringify(sanitizedMerchants)}`,
             mime_type: mimeType,
           } as const);
 
-      const promptText = `Extract all financial transactions from this bank/credit card statement or screenshot.
+      const promptText = `Extract every transaction row from this credit card/bank statement or screenshot.
 Rules:
-1. Format every date strictly as YYYY-MM-DD (if year is omitted on a statement row, infer the year from the statement header or use 2026).
-2. Never include card numbers, account numbers, or personal names.
-3. Set tx_type to "expense" for purchases, "interest_charge" for interest/finance fees, "debt_payment" for payments toward the credit card bill, or "income" for deposits.
-4. Pick the closest category_id from: [${categoryListText}].`;
+1. Date strictly as YYYY-MM-DD (infer year from statement header or 2026 if omitted).
+2. Strip card/account numbers and personal names from clean_merchant.
+3. tx_type: "expense" (purchase), "interest_charge" (interest/fee), "debt_payment" (card bill payment), or "income" (deposit).
+4. Pick closest category_id from: [${categoryListText}].`;
 
       let outputText: string | null | undefined = null;
+      let modelUsed = "gemini-4-hydrogen";
 
       try {
-        // Primary: gemini-3.5-flash-lite with minimal thinking is ultra-fast (3-6s) on multi-page PDFs
-        const fastInteraction = await ai.interactions.create(
+        // Primary: gemini-4-hydrogen (low thinking) — fast, Free-Tier multimodal model optimized for tables & dense PDFs
+        const primaryInteraction = await ai.interactions.create(
+          {
+            model: "gemini-4-hydrogen",
+            store: false,
+            generation_config: {
+              thinking_level: "low",
+            },
+            input: [mediaPart, { type: "text", text: promptText }],
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: extractionSchema,
+            },
+          },
+          { timeout_ms: 35000, maxRetries: 0 }
+        );
+        outputText = primaryInteraction.output_text;
+      } catch {
+        // Fallback: gemini-3.5-flash-lite (minimal thinking) — ultra-fast high-throughput fallback
+        modelUsed = "gemini-3.5-flash-lite";
+        const fallbackInteraction = await ai.interactions.create(
           {
             model: "gemini-3.5-flash-lite",
             store: false,
@@ -277,32 +298,13 @@ Rules:
               schema: extractionSchema,
             },
           },
-          { timeout_ms: 8500, maxRetries: 0 }
-        );
-        outputText = fastInteraction.output_text;
-      } catch {
-        // Fallback: gemini-3.8-flash with low thinking
-        const fallbackInteraction = await ai.interactions.create(
-          {
-            model: "gemini-3.8-flash",
-            store: false,
-            generation_config: {
-              thinking_level: "low",
-            },
-            input: [mediaPart, { type: "text", text: promptText }],
-            response_format: {
-              type: "text",
-              mime_type: "application/json",
-              schema: extractionSchema,
-            },
-          },
-          { timeout_ms: 8500, maxRetries: 0 }
+          { timeout_ms: 20000, maxRetries: 0 }
         );
         outputText = fallbackInteraction.output_text;
       }
 
       const parsed = safeParseModelJson(outputText, { transactions: [] });
-      return NextResponse.json(parsed);
+      return NextResponse.json({ ...parsed, modelUsed });
     }
 
     // ========================================================================
@@ -390,11 +392,11 @@ ${JSON.stringify(summaryPayload)}`,
               schema: reportSchema,
             },
           },
-          { timeout_ms: 7500, maxRetries: 0 }
+          { timeout_ms: 15000, maxRetries: 0 }
         );
 
         const timeoutPromise = new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), 7500)
+          setTimeout(() => resolve(null), 15000)
         );
 
         const interaction = await Promise.race([
@@ -483,11 +485,11 @@ Instructions:
             },
             input: prompt,
           },
-          { timeout_ms: 8000, maxRetries: 0 }
+          { timeout_ms: 15000, maxRetries: 0 }
         );
 
         const timeoutPromise = new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), 8000)
+          setTimeout(() => resolve(null), 15000)
         );
 
         const interaction = await Promise.race([

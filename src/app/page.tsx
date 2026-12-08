@@ -100,7 +100,7 @@ async function compressImageFileToBase64(
     const img = new Image();
     img.onload = () => {
       try {
-        const maxDim = 1600;
+        const maxDim = 1400;
         let { width, height } = img;
         if (width > maxDim || height > maxDim) {
           const scale = Math.min(maxDim / width, maxDim / height);
@@ -119,7 +119,7 @@ async function compressImageFileToBase64(
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
         URL.revokeObjectURL(url);
         const commaIdx = dataUrl.indexOf(",");
         resolve({
@@ -987,7 +987,7 @@ export default function BudgetPlannerApp() {
         }
 
         setImportStatusMsg(
-          `Extracting transactions from ${file.name} via Gemini (usually takes 5–15 seconds)...`
+          `Extracting transactions from ${file.name} via Gemini 4 Hydrogen (usually takes 5–20 seconds)...`
         );
 
         let base64Data: string;
@@ -1003,6 +1003,7 @@ export default function BudgetPlannerApp() {
         }
 
         const data = await safeFetchJson<{
+          modelUsed?: string;
           transactions?: Array<{
             date: string;
             clean_merchant: string;
@@ -1078,8 +1079,12 @@ export default function BudgetPlannerApp() {
 
         extracted.sort((a, b) => b.date.localeCompare(a.date));
         setStagedRows(extracted);
+        const modelLabel =
+          data.modelUsed === "gemini-3.5-flash-lite"
+            ? "Gemini 3.5 Flash-Lite"
+            : "Gemini 4 Hydrogen";
         setImportStatusMsg(
-          `Extracted ${extracted.length} transaction(s) from ${file.name} via Gemini (store: false). Review below and click Commit Import.`
+          `Extracted ${extracted.length} transaction(s) from ${file.name} via ${modelLabel} (store: false). Review below and click Confirm & Import.`
         );
       } else {
         setImportStatusMsg(
@@ -1572,7 +1577,7 @@ export default function BudgetPlannerApp() {
                 </span>
               </div>
               <p className="text-xs text-slate-400 hidden sm:block">
-                Zero-PII Local Sanitizer • Free-Tier Gemini 3.8 • Desktop &amp;
+                Zero-PII Local Sanitizer • Free-Tier Gemini 4 • Desktop &amp;
                 Mobile PWA
               </p>
             </div>
@@ -2479,7 +2484,7 @@ export default function BudgetPlannerApp() {
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="rounded-md bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-                      Gemini 3.8 Flash • Free Tier • store: false
+                      Gemini 3.5 Flash-Lite • Free Tier • store: false
                     </span>
                     <span className="text-xs text-slate-400">
                       Zero-PII Aggregated Analysis
@@ -2816,8 +2821,8 @@ export default function BudgetPlannerApp() {
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
                     No bank login needed. Drop a CSV/OFX statement (parsed 100%
-                    locally) or a screenshot of your credit card app (extracted
-                    via Gemini 3.8 Flash with PII stripped).
+                    locally) or a PDF/screenshot of your credit card app
+                    (extracted via Gemini 4 Hydrogen with PII stripped).
                   </p>
                 </div>
 

@@ -1244,7 +1244,9 @@ export default function BudgetPlannerApp() {
         const modelLabel =
           data.modelUsed === "gemini-3.5-flash-lite"
             ? "Gemini 3.5 Flash-Lite"
-            : "Gemini 4 Hydrogen";
+            : data.modelUsed === "gemini-3.8-flash"
+              ? "Gemini 3.8 Flash"
+              : "Gemini 4 Hydrogen";
         setImportStatusMsg(
           `Extracted ${extracted.length} transaction(s) from ${file.name} via ${modelLabel} (store: false). Review below and click Confirm & Import.`
         );

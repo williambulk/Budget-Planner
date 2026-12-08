@@ -259,48 +259,92 @@ Rules:
 3. tx_type: "expense" (purchase), "interest_charge" (interest/fee), "debt_payment" (card bill payment), or "income" (deposit).
 4. Pick closest category_id from: [${categoryListText}].`;
 
-      let outputText: string | null | undefined = null;
-      let modelUsed = "gemini-4-hydrogen";
+      const candidates: Array<{
+        model: string;
+        thinking_level: "low" | "minimal";
+        timeout_ms: number;
+      }> = [
+        { model: "gemini-4-hydrogen", thinking_level: "low", timeout_ms: 22000 },
+        { model: "gemini-3.8-flash", thinking_level: "low", timeout_ms: 20000 },
+        {
+          model: "gemini-3.5-flash-lite",
+          thinking_level: "minimal",
+          timeout_ms: 15000,
+        },
+      ];
 
-      try {
-        // Primary: gemini-4-hydrogen (low thinking) — fast, Free-Tier multimodal model optimized for tables & dense PDFs
-        const primaryInteraction = await ai.interactions.create(
-          {
-            model: "gemini-4-hydrogen",
-            store: false,
-            generation_config: {
-              thinking_level: "low",
+      let outputText: string | null | undefined = null;
+      let modelUsed = candidates[0].model;
+      const attemptErrors: string[] = [];
+      const startedAt = Date.now();
+
+      const runExtraction = async (candidate: (typeof candidates)[number]) => {
+        const t0 = Date.now();
+        try {
+          const interaction = await ai.interactions.create(
+            {
+              model: candidate.model,
+              store: false,
+              generation_config: {
+                thinking_level: candidate.thinking_level,
+              },
+              input: [mediaPart, { type: "text", text: promptText }],
+              response_format: {
+                type: "text",
+                mime_type: "application/json",
+                schema: extractionSchema,
+              },
             },
-            input: [mediaPart, { type: "text", text: promptText }],
-            response_format: {
-              type: "text",
-              mime_type: "application/json",
-              schema: extractionSchema,
-            },
-          },
-          { timeout_ms: 35000, maxRetries: 0 }
+            { timeout_ms: candidate.timeout_ms, maxRetries: 0 }
+          );
+          if (interaction.output_text?.trim()) {
+            modelUsed = candidate.model;
+            outputText = interaction.output_text;
+            return true;
+          }
+          const emptyMsg = `${candidate.model}: empty response`;
+          console.error(`[extract_statement] ${emptyMsg} (${Date.now() - t0}ms)`);
+          attemptErrors.push(emptyMsg);
+          return false;
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(
+            `[extract_statement] ${candidate.model} failed (${Date.now() - t0}ms): ${msg}`
+          );
+          attemptErrors.push(`${candidate.model}: ${msg.slice(0, 140)}`);
+          return false;
+        }
+      };
+
+      for (const candidate of candidates) {
+        if (await runExtraction(candidate)) break;
+      }
+
+      // If all 3 model pools failed quickly with transient 503/429 spikes, wait briefly and retry gemini-3.8-flash once
+      if (
+        !outputText &&
+        Date.now() - startedAt < 22000 &&
+        attemptErrors.some((e) => /503|429|high demand|overloaded/i.test(e))
+      ) {
+        await new Promise((r) => setTimeout(r, 1500));
+        await runExtraction({
+          model: "gemini-3.8-flash",
+          thinking_level: "low",
+          timeout_ms: 18000,
+        });
+      }
+
+      if (!outputText) {
+        const allOverloaded =
+          attemptErrors.length > 0 &&
+          attemptErrors.every((e) => /503|429|high demand|overloaded/i.test(e));
+        const userMessage = allOverloaded
+          ? "Gemini PDF/image models are experiencing a brief high-demand spike (503). Please try again in a few seconds, or upload your bank CSV/OFX for instant local parsing."
+          : `Statement extraction failed across all Gemini models (${attemptErrors.join(" | ")})`;
+        return NextResponse.json(
+          { error: userMessage, details: attemptErrors },
+          { status: allOverloaded ? 503 : 502 }
         );
-        outputText = primaryInteraction.output_text;
-      } catch {
-        // Fallback: gemini-3.5-flash-lite (minimal thinking) — ultra-fast high-throughput fallback
-        modelUsed = "gemini-3.5-flash-lite";
-        const fallbackInteraction = await ai.interactions.create(
-          {
-            model: "gemini-3.5-flash-lite",
-            store: false,
-            generation_config: {
-              thinking_level: "minimal",
-            },
-            input: [mediaPart, { type: "text", text: promptText }],
-            response_format: {
-              type: "text",
-              mime_type: "application/json",
-              schema: extractionSchema,
-            },
-          },
-          { timeout_ms: 20000, maxRetries: 0 }
-        );
-        outputText = fallbackInteraction.output_text;
       }
 
       const parsed = safeParseModelJson(outputText, { transactions: [] });

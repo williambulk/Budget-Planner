@@ -373,14 +373,12 @@ export default function BudgetPlannerApp() {
     }
   }
 
-  // Ensure importTargetCardId always points to an existing card
-  // (fixes stale "card-1" ID after clicking "Start Fresh" and adding your own cards)
+  // Ensure importTargetCardId never points to a deleted/stale card ID
+  // while preserving "" when the user explicitly selects "Checking / Debit / Cash"
   useEffect(() => {
     const validIds = new Set(state.creditCards.map((c) => c.id));
     if (importTargetCardId && !validIds.has(importTargetCardId)) {
       setImportTargetCardId(state.creditCards[0]?.id || "");
-    } else if (!importTargetCardId && state.creditCards.length > 0) {
-      setImportTargetCardId(state.creditCards[0].id);
     }
   }, [state.creditCards, importTargetCardId]);
 
@@ -1097,21 +1095,28 @@ export default function BudgetPlannerApp() {
     setImportStatusMsg(null);
 
     const existingHashes = new Set(state.transactions.map((t) => t.dedupHash));
-    const isCardStatement = true;
+    const isCardStatement = Boolean(importTargetCardId);
 
     try {
       const lowerName = file.name.toLowerCase();
 
-      // Auto-detect target Credit Card if filename matches any word in a card's name (e.g. "cibc", "costco", "capital")
-      const matchedCard = state.creditCards.find((card) => {
-        const words = card.name
-          .toLowerCase()
-          .split(/[^a-z0-9]+/)
-          .filter((w) => w.length >= 3);
-        return words.some((w) => lowerName.includes(w));
-      });
-      if (matchedCard) {
-        setImportTargetCardId(matchedCard.id);
+      // Auto-detect target Credit Card from filename only if user hasn't explicitly chosen Checking/Debit ("")
+      // and the filename doesn't indicate a checking/debit account
+      const looksLikeDebitFile =
+        lowerName.includes("debit") ||
+        lowerName.includes("chequing") ||
+        lowerName.includes("checking");
+      if (importTargetCardId !== "" && !looksLikeDebitFile) {
+        const matchedCard = state.creditCards.find((card) => {
+          const words = card.name
+            .toLowerCase()
+            .split(/[^a-z0-9]+/)
+            .filter((w) => w.length >= 3);
+          return words.some((w) => lowerName.includes(w));
+        });
+        if (matchedCard) {
+          setImportTargetCardId(matchedCard.id);
+        }
       }
 
       const isCsvOrOfx =

@@ -4,6 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AiCoachReport,
   AutomatedBankBill,
+  Category,
+  CategoryBucket,
   CreditCardDebt,
   CurrencyCode,
   INITIAL_PLANNER_STATE,
@@ -282,6 +284,69 @@ function renderFormattedAiText(rawText: string): React.ReactNode {
 
 type ActiveTab = "debt" | "insights" | "transactions";
 
+const CREATE_NEW_CATEGORY_OPTION = "__create_new_category__";
+
+const CATEGORY_COLOR_PALETTE = [
+  "#38bdf8", // sky
+  "#34d399", // emerald
+  "#60a5fa", // blue
+  "#818cf8", // indigo
+  "#c084fc", // purple
+  "#f472b6", // pink
+  "#fb923c", // orange
+  "#facc15", // yellow
+  "#2dd4bf", // teal
+  "#f87171", // rose
+];
+
+const SYSTEM_CATEGORY_IDS = new Set([
+  "cat-debt-payment",
+  "cat-savings",
+  "cat-income",
+]);
+
+type PendingCategoryTarget =
+  | { type: "none" }
+  | { type: "transaction"; txId: string }
+  | { type: "bill"; billId: string }
+  | { type: "staged"; rowIndex: number };
+
+function insertCategoryOrdered(
+  categories: Category[],
+  newCategory: Category
+): Category[] {
+  const firstSystemIdx = categories.findIndex((c) =>
+    SYSTEM_CATEGORY_IDS.has(c.id)
+  );
+  if (firstSystemIdx === -1) {
+    return [...categories, newCategory];
+  }
+  return [
+    ...categories.slice(0, firstSystemIdx),
+    newCategory,
+    ...categories.slice(firstSystemIdx),
+  ];
+}
+
+function pickNextCategoryColor(categories: Category[]): string {
+  const counts = new Map<string, number>();
+  for (const hex of CATEGORY_COLOR_PALETTE) counts.set(hex, 0);
+  for (const cat of categories) {
+    const key = (cat.color || "").toLowerCase();
+    if (counts.has(key)) counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  let best = CATEGORY_COLOR_PALETTE[0];
+  let bestCount = Infinity;
+  for (const hex of CATEGORY_COLOR_PALETTE) {
+    const c = counts.get(hex) || 0;
+    if (c < bestCount) {
+      best = hex;
+      bestCount = c;
+    }
+  }
+  return best;
+}
+
 export default function BudgetPlannerApp() {
   const [state, setState] = useState<PlannerState>(INITIAL_PLANNER_STATE);
   const [hydrated, setHydrated] = useState(false);
@@ -329,6 +394,45 @@ export default function BudgetPlannerApp() {
   const [newBillName, setNewBillName] = useState("");
   const [newBillAmount, setNewBillAmount] = useState("");
   const [newBillCategoryId, setNewBillCategoryId] = useState("cat-housing");
+  const [showInlineBillCat, setShowInlineBillCat] = useState(false);
+  const [inlineBillCatName, setInlineBillCatName] = useState("");
+  const [inlineBillCatBucket, setInlineBillCatBucket] = useState<
+    "essential_fixed" | "flexible_spend"
+  >("essential_fixed");
+  const [inlineBillCatTarget, setInlineBillCatTarget] = useState("");
+  const [inlineBillCatColor, setInlineBillCatColor] = useState(
+    CATEGORY_COLOR_PALETTE[0]
+  );
+  const [inlineBillCatError, setInlineBillCatError] = useState<string | null>(
+    null
+  );
+
+  // Inline quick-create category inside Quick-Add Transaction Modal
+  const [showInlineQaCat, setShowInlineQaCat] = useState(false);
+  const [inlineQaCatName, setInlineQaCatName] = useState("");
+  const [inlineQaCatBucket, setInlineQaCatBucket] = useState<
+    "essential_fixed" | "flexible_spend"
+  >("flexible_spend");
+  const [inlineQaCatTarget, setInlineQaCatTarget] = useState("");
+  const [inlineQaCatColor, setInlineQaCatColor] = useState(
+    CATEGORY_COLOR_PALETTE[6]
+  );
+  const [inlineQaCatError, setInlineQaCatError] = useState<string | null>(null);
+
+  // Add / Manage Categories Modal (<dialog>) state
+  const categoryDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [newCatName, setNewCatName] = useState("");
+  const [newCatBucket, setNewCatBucket] = useState<
+    "essential_fixed" | "flexible_spend"
+  >("flexible_spend");
+  const [newCatTarget, setNewCatTarget] = useState("");
+  const [newCatColor, setNewCatColor] = useState(CATEGORY_COLOR_PALETTE[0]);
+  const [categoryError, setCategoryError] = useState<string | null>(null);
+  const [categorySuccessMsg, setCategorySuccessMsg] = useState<string | null>(
+    null
+  );
+  const [pendingCategoryTarget, setPendingCategoryTarget] =
+    useState<PendingCategoryTarget>({ type: "none" });
 
   // Settings Modal (<dialog>) & two-step reset confirmation state
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -958,6 +1062,10 @@ export default function BudgetPlannerApp() {
 
     setQaAmount("");
     setQaMerchant("");
+    setShowInlineQaCat(false);
+    setInlineQaCatName("");
+    setInlineQaCatTarget("");
+    setInlineQaCatError(null);
     quickAddDialogRef.current?.close();
   }
 
@@ -1074,6 +1182,10 @@ export default function BudgetPlannerApp() {
 
     setNewBillName("");
     setNewBillAmount("");
+    setShowInlineBillCat(false);
+    setInlineBillCatName("");
+    setInlineBillCatTarget("");
+    setInlineBillCatError(null);
     bankBillDialogRef.current?.close();
   }
 
@@ -1084,6 +1196,276 @@ export default function BudgetPlannerApp() {
         (b) => b.id !== id
       ),
     }));
+  }
+
+  function handleUpdateBankBillCategory(billId: string, categoryId: string) {
+    if (categoryId === CREATE_NEW_CATEGORY_OPTION) {
+      openCategoryModal({
+        defaultBucket: "essential_fixed",
+        target: { type: "bill", billId },
+      });
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      automatedBankBills: (prev.automatedBankBills || []).map((b) =>
+        b.id === billId ? { ...b, categoryId } : b
+      ),
+    }));
+  }
+
+  function buildValidatedCategory(
+    name: string,
+    bucket: "essential_fixed" | "flexible_spend",
+    rawTarget: string,
+    color: string
+  ): { category: Category; error?: undefined } | { category?: undefined; error: string } {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      return { error: "Please enter a category name." };
+    }
+    const exists = state.categories.some(
+      (c) => c.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (exists) {
+      return { error: `A category named "${trimmed}" already exists.` };
+    }
+    const parsedTarget = rawTarget.trim() === "" ? 0 : parseFloat(rawTarget);
+    const monthlySoftTarget =
+      Number.isFinite(parsedTarget) && parsedTarget >= 0
+        ? Math.round(parsedTarget)
+        : 0;
+    const slug = trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24);
+    return {
+      category: {
+        id: `cat-${slug || "custom"}-${Date.now().toString(36)}`,
+        name: trimmed,
+        bucket,
+        monthlySoftTarget,
+        color: color || pickNextCategoryColor(state.categories),
+      },
+    };
+  }
+
+  function openCategoryModal(options?: {
+    defaultBucket?: "essential_fixed" | "flexible_spend";
+    target?: PendingCategoryTarget;
+  }) {
+    setNewCatName("");
+    setNewCatTarget("");
+    setNewCatBucket(options?.defaultBucket || "flexible_spend");
+    setNewCatColor(pickNextCategoryColor(state.categories));
+    setCategoryError(null);
+    setCategorySuccessMsg(null);
+    setPendingCategoryTarget(options?.target || { type: "none" });
+    categoryDialogRef.current?.showModal();
+  }
+
+  function handleAddCategorySubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const res = buildValidatedCategory(
+      newCatName,
+      newCatBucket,
+      newCatTarget,
+      newCatColor
+    );
+    if (res.error || !res.category) {
+      setCategoryError(res.error || "Invalid category.");
+      return;
+    }
+
+    const created = res.category;
+    const target = pendingCategoryTarget;
+
+    setState((prev) => {
+      const nextCategories = insertCategoryOrdered(prev.categories, created);
+
+      if (target.type === "transaction") {
+        const targetTx = prev.transactions.find((t) => t.id === target.txId);
+        return {
+          ...prev,
+          categories: nextCategories,
+          transactions: prev.transactions.map((item) =>
+            item.id === target.txId
+              ? { ...item, categoryId: created.id }
+              : item
+          ),
+          merchantRules: targetTx
+            ? [
+                {
+                  id: `rule-${Date.now()}`,
+                  matchPattern: targetTx.cleanMerchant.toUpperCase(),
+                  cleanMerchant: targetTx.cleanMerchant,
+                  categoryId: created.id,
+                  isRecurring: targetTx.isRecurring,
+                },
+                ...prev.merchantRules.filter(
+                  (r) =>
+                    r.matchPattern.toUpperCase() !==
+                    targetTx.cleanMerchant.toUpperCase()
+                ),
+              ]
+            : prev.merchantRules,
+        };
+      }
+
+      if (target.type === "bill") {
+        return {
+          ...prev,
+          categories: nextCategories,
+          automatedBankBills: (prev.automatedBankBills || []).map((b) =>
+            b.id === target.billId ? { ...b, categoryId: created.id } : b
+          ),
+        };
+      }
+
+      return {
+        ...prev,
+        categories: nextCategories,
+      };
+    });
+
+    if (target.type === "staged") {
+      setStagedRows((prev) =>
+        prev.map((row, idx) =>
+          idx === target.rowIndex ? { ...row, categoryId: created.id } : row
+        )
+      );
+    }
+
+    setNewCatName("");
+    setNewCatTarget("");
+    setCategoryError(null);
+    setNewCatColor(pickNextCategoryColor([...state.categories, created]));
+
+    if (target.type !== "none") {
+      setPendingCategoryTarget({ type: "none" });
+      categoryDialogRef.current?.close();
+    } else {
+      setCategorySuccessMsg(`Added "${created.name}"`);
+    }
+  }
+
+  function handleInlineBillCategoryCreate() {
+    const res = buildValidatedCategory(
+      inlineBillCatName,
+      inlineBillCatBucket,
+      inlineBillCatTarget,
+      inlineBillCatColor
+    );
+    if (res.error || !res.category) {
+      setInlineBillCatError(res.error || "Invalid category.");
+      return;
+    }
+    const created = res.category;
+    setState((prev) => ({
+      ...prev,
+      categories: insertCategoryOrdered(prev.categories, created),
+    }));
+    setNewBillCategoryId(created.id);
+    setInlineBillCatName("");
+    setInlineBillCatTarget("");
+    setInlineBillCatError(null);
+    setShowInlineBillCat(false);
+  }
+
+  function handleInlineQaCategoryCreate() {
+    const res = buildValidatedCategory(
+      inlineQaCatName,
+      inlineQaCatBucket,
+      inlineQaCatTarget,
+      inlineQaCatColor
+    );
+    if (res.error || !res.category) {
+      setInlineQaCatError(res.error || "Invalid category.");
+      return;
+    }
+    const created = res.category;
+    setState((prev) => ({
+      ...prev,
+      categories: insertCategoryOrdered(prev.categories, created),
+    }));
+    setQaCategoryId(created.id);
+    setInlineQaCatName("");
+    setInlineQaCatTarget("");
+    setInlineQaCatError(null);
+    setShowInlineQaCat(false);
+  }
+
+  function handleToggleCategoryBucket(categoryId: string) {
+    setState((prev) => ({
+      ...prev,
+      categories: prev.categories.map((cat) => {
+        if (cat.id !== categoryId || SYSTEM_CATEGORY_IDS.has(cat.id)) {
+          return cat;
+        }
+        const nextBucket: CategoryBucket =
+          cat.bucket === "essential_fixed"
+            ? "flexible_spend"
+            : "essential_fixed";
+        return { ...cat, bucket: nextBucket };
+      }),
+    }));
+  }
+
+  function handleDeleteCategory(categoryId: string) {
+    if (SYSTEM_CATEGORY_IDS.has(categoryId)) return;
+    const remainingExpenseCats = state.categories.filter(
+      (c) =>
+        c.id !== categoryId &&
+        (c.bucket === "essential_fixed" || c.bucket === "flexible_spend")
+    );
+    if (remainingExpenseCats.length === 0) {
+      setCategoryError("Keep at least one spending category.");
+      return;
+    }
+
+    const deletingCat = state.categories.find((c) => c.id === categoryId);
+    const preferredFallbackId =
+      deletingCat?.bucket === "essential_fixed"
+        ? "cat-housing"
+        : "cat-shopping";
+    const fallbackCat =
+      remainingExpenseCats.find((c) => c.id === preferredFallbackId) ||
+      remainingExpenseCats.find((c) => c.bucket === deletingCat?.bucket) ||
+      remainingExpenseCats[0];
+
+    setState((prev) => ({
+      ...prev,
+      categories: prev.categories.filter((c) => c.id !== categoryId),
+      transactions: prev.transactions.map((tx) =>
+        tx.categoryId === categoryId
+          ? { ...tx, categoryId: fallbackCat.id }
+          : tx
+      ),
+      automatedBankBills: (prev.automatedBankBills || []).map((bill) =>
+        bill.categoryId === categoryId
+          ? { ...bill, categoryId: fallbackCat.id }
+          : bill
+      ),
+      merchantRules: prev.merchantRules.map((rule) =>
+        rule.categoryId === categoryId
+          ? { ...rule, categoryId: fallbackCat.id }
+          : rule
+      ),
+    }));
+
+    setStagedRows((prev) =>
+      prev.map((row) =>
+        row.categoryId === categoryId
+          ? { ...row, categoryId: fallbackCat.id }
+          : row
+      )
+    );
+
+    if (qaCategoryId === categoryId) setQaCategoryId(fallbackCat.id);
+    if (newBillCategoryId === categoryId) setNewBillCategoryId(fallbackCat.id);
+    setCategoryError(null);
+    setCategorySuccessMsg(null);
   }
 
   // File upload handler (CSV / OFX locally, or Screenshot / PDF via Gemini Multimodal)
@@ -2209,25 +2591,69 @@ export default function BudgetPlannerApp() {
               <span className="text-[11px] font-medium text-sky-300">
                 Auto-Pay Bank Bills (Included Monthly):
               </span>
-              {state.automatedBankBills.map((bill) => (
-                <div
-                  key={bill.id}
-                  className="inline-flex items-center gap-2 rounded-xl border border-sky-500/30 bg-slate-950 px-3 py-1.5 text-xs"
-                >
-                  <span className="font-semibold text-white">{bill.name}:</span>
-                  <span className="text-sky-400 font-bold">
-                    -{formatMoney(bill.monthlyAmount, state.currency)}/mo
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveBankBill(bill.id)}
-                    className="text-slate-500 hover:text-rose-400 ml-1 cursor-pointer"
-                    title="Remove automated bank bill"
+              {state.automatedBankBills.map((bill) => {
+                const billCat = state.categories.find(
+                  (c) => c.id === bill.categoryId
+                );
+                return (
+                  <div
+                    key={bill.id}
+                    className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-slate-950 px-3 py-1.5 text-xs"
                   >
-                    ✕
-                  </button>
-                </div>
-              ))}
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: billCat?.color || "#38bdf8" }}
+                    />
+                    <span className="font-semibold text-white">
+                      {bill.name}:
+                    </span>
+                    <span className="text-sky-400 font-bold">
+                      -{formatMoney(bill.monthlyAmount, state.currency)}/mo
+                    </span>
+                    <select
+                      aria-label={`Category for ${bill.name}`}
+                      value={bill.categoryId}
+                      onChange={(e) =>
+                        handleUpdateBankBillCategory(bill.id, e.target.value)
+                      }
+                      className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 focus:border-sky-500 focus:outline-none"
+                    >
+                      {state.categories
+                        .filter(
+                          (c) =>
+                            c.bucket === "essential_fixed" ||
+                            c.bucket === "flexible_spend"
+                        )
+                        .map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      <option value={CREATE_NEW_CATEGORY_OPTION}>
+                        + Add New Category...
+                      </option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveBankBill(bill.id)}
+                      className="text-slate-500 hover:text-rose-400 ml-0.5 cursor-pointer"
+                      title="Remove automated bank bill"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() =>
+                  openCategoryModal({ defaultBucket: "essential_fixed" })
+                }
+                className="rounded-xl border border-slate-700 hover:border-sky-500/50 bg-slate-950 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:text-sky-300 transition cursor-pointer"
+                title="Add or manage monthly bill and spending categories"
+              >
+                + New Category
+              </button>
             </div>
           )}
 
@@ -2963,7 +3389,7 @@ export default function BudgetPlannerApp() {
             {/* Category Burn-Rate Pacing vs. Top Merchants */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               <div className="lg:col-span-2 rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-base font-bold text-white">
                       Where Did My Money Go? (Category Pacing)
@@ -2974,6 +3400,13 @@ export default function BudgetPlannerApp() {
                       targets help you spot leaks without rigid YNAB envelopes.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => openCategoryModal()}
+                    className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 cursor-pointer"
+                  >
+                    + Add / Manage Categories
+                  </button>
                 </div>
 
                 <div className="space-y-4">
@@ -3301,9 +3734,38 @@ export default function BudgetPlannerApp() {
                                 </select>
                               </td>
                               <td className="p-2.5">
-                                {state.categories.find(
-                                  (c) => c.id === r.categoryId
-                                )?.name || r.categoryId}
+                                <select
+                                  aria-label={`Category for staged ${r.cleanMerchant}`}
+                                  value={r.categoryId}
+                                  onChange={(e) => {
+                                    const nextCatId = e.target.value;
+                                    if (
+                                      nextCatId === CREATE_NEW_CATEGORY_OPTION
+                                    ) {
+                                      openCategoryModal({
+                                        target: { type: "staged", rowIndex: i },
+                                      });
+                                      return;
+                                    }
+                                    setStagedRows((prev) =>
+                                      prev.map((item, idx) =>
+                                        idx === i
+                                          ? { ...item, categoryId: nextCatId }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-200"
+                                >
+                                  {state.categories.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.name}
+                                    </option>
+                                  ))}
+                                  <option value={CREATE_NEW_CATEGORY_OPTION}>
+                                    + Add New Category...
+                                  </option>
+                                </select>
                               </td>
                               <td className="p-2.5 text-right font-semibold">
                                 {formatMoney(r.amount, state.currency)}
@@ -3397,6 +3859,14 @@ export default function BudgetPlannerApp() {
                     <option value="debt_payment">Card Debt Payments</option>
                     <option value="income">Income</option>
                   </select>
+
+                  <button
+                    type="button"
+                    onClick={() => openCategoryModal()}
+                    className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 cursor-pointer"
+                  >
+                    + Add Category
+                  </button>
                 </div>
               </div>
 
@@ -3617,6 +4087,15 @@ export default function BudgetPlannerApp() {
                               value={tx.categoryId}
                               onChange={(e) => {
                                 const newCatId = e.target.value;
+                                if (newCatId === CREATE_NEW_CATEGORY_OPTION) {
+                                  openCategoryModal({
+                                    target: {
+                                      type: "transaction",
+                                      txId: tx.id,
+                                    },
+                                  });
+                                  return;
+                                }
                                 setState((prev) => ({
                                   ...prev,
                                   transactions: prev.transactions.map((item) =>
@@ -3648,6 +4127,9 @@ export default function BudgetPlannerApp() {
                                   {c.name}
                                 </option>
                               ))}
+                              <option value={CREATE_NEW_CATEGORY_OPTION}>
+                                + Add New Category...
+                              </option>
                             </select>
                           </td>
                           <td
@@ -3780,7 +4262,11 @@ export default function BudgetPlannerApp() {
           </h3>
           <button
             type="button"
-            onClick={() => quickAddDialogRef.current?.close()}
+            onClick={() => {
+              setShowInlineQaCat(false);
+              setInlineQaCatError(null);
+              quickAddDialogRef.current?.close();
+            }}
             className="text-slate-400 hover:text-white text-sm cursor-pointer"
           >
             ✕
@@ -3872,10 +4358,40 @@ export default function BudgetPlannerApp() {
 
             {qaType === "expense" && (
               <div>
-                <label className="block text-slate-400 mb-1">Category</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-400">Category</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowInlineQaCat((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          setInlineQaCatColor(
+                            pickNextCategoryColor(state.categories)
+                          );
+                          setInlineQaCatError(null);
+                        }
+                        return next;
+                      });
+                    }}
+                    className="text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                  >
+                    {showInlineQaCat ? "Cancel" : "+ New"}
+                  </button>
+                </div>
                 <select
                   value={qaCategoryId}
-                  onChange={(e) => setQaCategoryId(e.target.value)}
+                  onChange={(e) => {
+                    if (e.target.value === CREATE_NEW_CATEGORY_OPTION) {
+                      setInlineQaCatColor(
+                        pickNextCategoryColor(state.categories)
+                      );
+                      setInlineQaCatError(null);
+                      setShowInlineQaCat(true);
+                      return;
+                    }
+                    setQaCategoryId(e.target.value);
+                  }}
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
                 >
                   {state.categories
@@ -3889,10 +4405,108 @@ export default function BudgetPlannerApp() {
                         {c.name}
                       </option>
                     ))}
+                  <option value={CREATE_NEW_CATEGORY_OPTION}>
+                    + Add New Category...
+                  </option>
                 </select>
               </div>
             )}
           </div>
+
+          {qaType === "expense" && showInlineQaCat && (
+            <div className="rounded-xl border border-emerald-500/35 bg-slate-950/90 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-emerald-300">
+                  Create New Category
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowInlineQaCat(false);
+                    setInlineQaCatError(null);
+                  }}
+                  className="text-slate-500 hover:text-slate-300 text-xs cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+              <input
+                type="text"
+                placeholder="Category name (e.g., Pets & Vet, Health, Travel)"
+                value={inlineQaCatName}
+                onChange={(e) => {
+                  setInlineQaCatName(e.target.value);
+                  if (inlineQaCatError) setInlineQaCatError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleInlineQaCategoryCreate();
+                  }
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-base sm:text-xs text-white"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  aria-label="New category type"
+                  value={inlineQaCatBucket}
+                  onChange={(e) =>
+                    setInlineQaCatBucket(
+                      e.target.value as "essential_fixed" | "flexible_spend"
+                    )
+                  }
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-base sm:text-xs text-white"
+                >
+                  <option value="flexible_spend">Flexible Spend</option>
+                  <option value="essential_fixed">Essential / Fixed</option>
+                </select>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  placeholder="Monthly target ($)"
+                  value={inlineQaCatTarget}
+                  onChange={(e) => setInlineQaCatTarget(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleInlineQaCategoryCreate();
+                    }
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-base sm:text-xs text-white"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CATEGORY_COLOR_PALETTE.map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      aria-label={`Select color ${hex}`}
+                      aria-pressed={inlineQaCatColor === hex}
+                      onClick={() => setInlineQaCatColor(hex)}
+                      className={`h-5 w-5 rounded-full cursor-pointer transition ${
+                        inlineQaCatColor === hex
+                          ? "ring-2 ring-white ring-offset-2 ring-offset-slate-950 scale-110"
+                          : "opacity-75 hover:opacity-100"
+                      }`}
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleInlineQaCategoryCreate}
+                  className="shrink-0 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-3 py-1.5 text-xs cursor-pointer"
+                >
+                  Add &amp; Select
+                </button>
+              </div>
+              {inlineQaCatError && (
+                <p className="text-[11px] text-rose-400">{inlineQaCatError}</p>
+              )}
+            </div>
+          )}
 
           {qaType === "expense" && (
             <div className="flex items-center justify-between pt-1">
@@ -4127,7 +4741,11 @@ export default function BudgetPlannerApp() {
           </div>
           <button
             type="button"
-            onClick={() => bankBillDialogRef.current?.close()}
+            onClick={() => {
+              setShowInlineBillCat(false);
+              setInlineBillCatError(null);
+              bankBillDialogRef.current?.close();
+            }}
             className="text-slate-400 hover:text-white text-sm cursor-pointer"
           >
             ✕
@@ -4166,10 +4784,44 @@ export default function BudgetPlannerApp() {
             </div>
 
             <div>
-              <label className="block text-slate-400 mb-1">Category</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-slate-400">Category</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowInlineBillCat((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        setInlineBillCatBucket("essential_fixed");
+                        setInlineBillCatTarget(newBillAmount || "");
+                        setInlineBillCatColor(
+                          pickNextCategoryColor(state.categories)
+                        );
+                        setInlineBillCatError(null);
+                      }
+                      return next;
+                    });
+                  }}
+                  className="text-[11px] font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                >
+                  {showInlineBillCat ? "Cancel" : "+ New Category"}
+                </button>
+              </div>
               <select
                 value={newBillCategoryId}
-                onChange={(e) => setNewBillCategoryId(e.target.value)}
+                onChange={(e) => {
+                  if (e.target.value === CREATE_NEW_CATEGORY_OPTION) {
+                    setInlineBillCatBucket("essential_fixed");
+                    setInlineBillCatTarget(newBillAmount || "");
+                    setInlineBillCatColor(
+                      pickNextCategoryColor(state.categories)
+                    );
+                    setInlineBillCatError(null);
+                    setShowInlineBillCat(true);
+                    return;
+                  }
+                  setNewBillCategoryId(e.target.value);
+                }}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
               >
                 {state.categories
@@ -4183,9 +4835,111 @@ export default function BudgetPlannerApp() {
                       {c.name}
                     </option>
                   ))}
+                <option value={CREATE_NEW_CATEGORY_OPTION}>
+                  + Add New Category...
+                </option>
               </select>
             </div>
           </div>
+
+          {showInlineBillCat && (
+            <div className="rounded-xl border border-sky-500/35 bg-slate-950/90 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-sky-300">
+                  Create New Monthly Bill Category
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowInlineBillCat(false);
+                    setInlineBillCatError(null);
+                  }}
+                  className="text-slate-500 hover:text-slate-300 text-xs cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+              <input
+                type="text"
+                placeholder="Category name (e.g., Insurance, Childcare, Utilities, Gym)"
+                value={inlineBillCatName}
+                onChange={(e) => {
+                  setInlineBillCatName(e.target.value);
+                  if (inlineBillCatError) setInlineBillCatError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleInlineBillCategoryCreate();
+                  }
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-base sm:text-xs text-white"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  aria-label="New bill category type"
+                  value={inlineBillCatBucket}
+                  onChange={(e) =>
+                    setInlineBillCatBucket(
+                      e.target.value as "essential_fixed" | "flexible_spend"
+                    )
+                  }
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-base sm:text-xs text-white"
+                >
+                  <option value="essential_fixed">
+                    Essential / Fixed Bill
+                  </option>
+                  <option value="flexible_spend">Flexible Spend</option>
+                </select>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  placeholder="Monthly target ($)"
+                  value={inlineBillCatTarget}
+                  onChange={(e) => setInlineBillCatTarget(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleInlineBillCategoryCreate();
+                    }
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-base sm:text-xs text-white"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CATEGORY_COLOR_PALETTE.map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      aria-label={`Select color ${hex}`}
+                      aria-pressed={inlineBillCatColor === hex}
+                      onClick={() => setInlineBillCatColor(hex)}
+                      className={`h-5 w-5 rounded-full cursor-pointer transition ${
+                        inlineBillCatColor === hex
+                          ? "ring-2 ring-white ring-offset-2 ring-offset-slate-950 scale-110"
+                          : "opacity-75 hover:opacity-100"
+                      }`}
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleInlineBillCategoryCreate}
+                  className="shrink-0 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold px-3 py-1.5 text-xs cursor-pointer"
+                >
+                  Create &amp; Select
+                </button>
+              </div>
+              {inlineBillCatError && (
+                <p className="text-[11px] text-rose-400">
+                  {inlineBillCatError}
+                </p>
+              )}
+            </div>
+          )}
 
           <button
             type="submit"
@@ -4250,6 +5004,36 @@ export default function BudgetPlannerApp() {
               <option value="EUR">EUR (€)</option>
               <option value="GBP">GBP (£)</option>
             </select>
+          </div>
+
+          {/* Transaction & Monthly Bill Categories */}
+          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+            <div>
+              <span className="font-semibold text-white block">
+                Transaction &amp; Bill Categories
+              </span>
+              <span className="text-[11px] text-slate-400">
+                {
+                  state.categories.filter(
+                    (c) =>
+                      c.bucket === "essential_fixed" ||
+                      c.bucket === "flexible_spend"
+                  ).length
+                }{" "}
+                spending categories active across bills, ledger &amp; AI imports
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmingReset(false);
+                settingsDialogRef.current?.close();
+                openCategoryModal();
+              }}
+              className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-300 cursor-pointer"
+            >
+              Manage
+            </button>
           </div>
 
           {/* Sync Status & Session Lock */}
@@ -4325,6 +5109,216 @@ export default function BudgetPlannerApp() {
               )}
             </div>
           </details>
+        </div>
+      </dialog>
+      {/* Native HTML <dialog> for Adding & Managing Transaction / Bill Categories */}
+      <dialog
+        ref={categoryDialogRef}
+        className="m-auto w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 text-slate-100 shadow-2xl"
+      >
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h3 className="text-base font-bold text-white">
+              {pendingCategoryTarget.type === "none"
+                ? "Add & Manage Categories"
+                : "Create & Assign New Category"}
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Custom categories appear across Monthly Bills, Quick-Add, Ledger,
+              Pacing, and Gemini AI statement imports.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setPendingCategoryTarget({ type: "none" });
+              setCategoryError(null);
+              setCategorySuccessMsg(null);
+              categoryDialogRef.current?.close();
+            }}
+            className="text-slate-400 hover:text-white text-sm cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={handleAddCategorySubmit} className="space-y-3.5 text-xs">
+          <div>
+            <label className="block text-slate-400 mb-1">Category Name</label>
+            <input
+              type="text"
+              required
+              placeholder="e.g., Car Insurance, Pets & Vet, Childcare, Health & Gym"
+              value={newCatName}
+              onChange={(e) => {
+                setNewCatName(e.target.value);
+                if (categoryError) setCategoryError(null);
+                if (categorySuccessMsg) setCategorySuccessMsg(null);
+              }}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">Budget Bucket</label>
+              <select
+                value={newCatBucket}
+                onChange={(e) =>
+                  setNewCatBucket(
+                    e.target.value as "essential_fixed" | "flexible_spend"
+                  )
+                }
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white"
+              >
+                <option value="essential_fixed">Essential / Fixed Bill</option>
+                <option value="flexible_spend">Flexible Spend</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">
+                Monthly Soft Target ($)
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                placeholder="e.g., 150 (optional)"
+                value={newCatTarget}
+                onChange={(e) => setNewCatTarget(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base sm:text-xs text-white font-semibold"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1.5">Color Tag</label>
+            <div className="flex flex-wrap items-center gap-2">
+              {CATEGORY_COLOR_PALETTE.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  aria-label={`Select color ${hex}`}
+                  aria-pressed={newCatColor === hex}
+                  onClick={() => setNewCatColor(hex)}
+                  className={`h-6 w-6 rounded-full cursor-pointer transition ${
+                    newCatColor === hex
+                      ? "ring-2 ring-white ring-offset-2 ring-offset-slate-900 scale-110"
+                      : "opacity-75 hover:opacity-100"
+                  }`}
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+            </div>
+          </div>
+
+          {categoryError && (
+            <p className="text-[11px] font-medium text-rose-400">
+              {categoryError}
+            </p>
+          )}
+          {categorySuccessMsg && (
+            <p className="text-[11px] font-medium text-emerald-400">
+              ✓ {categorySuccessMsg}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-2.5 transition cursor-pointer"
+          >
+            {pendingCategoryTarget.type === "none"
+              ? "Add Category"
+              : "Create & Assign Category"}
+          </button>
+        </form>
+
+        {/* Existing Spending Categories List */}
+        <div className="mt-5 pt-4 border-t border-slate-800 space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-200">
+              Your Spending Categories (
+              {
+                state.categories.filter(
+                  (c) =>
+                    c.bucket === "essential_fixed" ||
+                    c.bucket === "flexible_spend"
+                ).length
+              }
+              )
+            </span>
+            <span className="text-[10px] text-slate-500">
+              Click bucket badge to switch Essential / Flexible
+            </span>
+          </div>
+
+          <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+            {state.categories
+              .filter(
+                (c) =>
+                  c.bucket === "essential_fixed" ||
+                  c.bucket === "flexible_spend"
+              )
+              .map((cat) => {
+                const txCount = state.transactions.filter(
+                  (t) => t.categoryId === cat.id
+                ).length;
+                const billCount = (state.automatedBankBills || []).filter(
+                  (b) => b.categoryId === cat.id
+                ).length;
+                const usageParts: string[] = [];
+                if (billCount > 0)
+                  usageParts.push(`${billCount} bill${billCount > 1 ? "s" : ""}`);
+                if (txCount > 0)
+                  usageParts.push(`${txCount} tx`);
+                return (
+                  <div
+                    key={cat.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: cat.color }}
+                      />
+                      <span className="font-medium text-slate-100 truncate">
+                        {cat.name}
+                      </span>
+                      {usageParts.length > 0 && (
+                        <span className="text-[10px] text-slate-500 shrink-0">
+                          ({usageParts.join(", ")})
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleCategoryBucket(cat.id)}
+                        className={`rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer transition ${
+                          cat.bucket === "essential_fixed"
+                            ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30"
+                            : "bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                        }`}
+                        title="Click to toggle between Essential/Fixed and Flexible Spend"
+                      >
+                        {cat.bucket === "essential_fixed"
+                          ? "Essential"
+                          : "Flexible"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCategory(cat.id)}
+                        className="text-slate-500 hover:text-rose-400 px-1 cursor-pointer"
+                        title="Delete category (any items using it will safely move to a default category)"
+                        aria-label={`Delete category ${cat.name}`}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
         </div>
       </dialog>
     </div>

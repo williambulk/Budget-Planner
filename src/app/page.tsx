@@ -1060,6 +1060,15 @@ export default function BudgetPlannerApp() {
       };
     });
 
+    const txMonth = qaDate.slice(0, 7);
+    if (
+      selectedMonth !== "all" &&
+      /^\d{4}-\d{2}$/.test(txMonth) &&
+      txMonth !== selectedMonth
+    ) {
+      setSelectedMonth(txMonth);
+    }
+
     setQaAmount("");
     setQaMerchant("");
     setShowInlineQaCat(false);
@@ -3866,6 +3875,23 @@ export default function BudgetPlannerApp() {
                     className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 cursor-pointer"
                   >
                     + Add Category
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const defaultCard =
+                        txFilterCard === "unassigned"
+                          ? ""
+                          : txFilterCard !== "all"
+                            ? txFilterCard
+                            : importTargetCardId;
+                      setQaCardId(defaultCard);
+                      quickAddDialogRef.current?.showModal();
+                    }}
+                    className="rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
+                  >
+                    + Add Transaction
                   </button>
                 </div>
               </div>
